@@ -85,7 +85,10 @@ enum ParkourRender {
         case .crumble:
             if s.shaking > 0 {
                 let t = Float(now.truncatingRemainder(dividingBy: 100))
-                c += SIMD3(sin(t * 71), sin(t * 93) * 0.6 - s.shaking * 2, cos(t * 83)) * (0.02 + 0.03 * s.shaking)
+                let jy: Float = sin(t * 93) * 0.6 - s.shaking * 2
+                let jitter = SIMD3<Float>(sin(t * 71), jy, cos(t * 83))
+                let amount: Float = 0.02 + 0.03 * s.shaking
+                c += jitter * amount
             }
             // Four loose pieces with gaps between them.
             let tan = simd_mix(SIMD3<Float>(0.8, 0.7, 0.48), SIMD3<Float>(0.85, 0.35, 0.2), SIMD3(repeating: s.shaking))

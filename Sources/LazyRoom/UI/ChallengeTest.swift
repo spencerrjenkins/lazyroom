@@ -366,7 +366,15 @@ extension FeatureTest {
         s.settings.effects = 0; s.settings.msaa = true; s.drones.removeAll(); s.propStates.removeAll(); s.bursts.removeAll()
         s.rooms[0].items.removeAll { $0.kind.spec.isEffect }
         s.touchRoom()
-        func detail(_ p: [UInt8]) -> Double { p.count < 8 ? 0 : stride(from: 0, to: p.count - 8, by: 4).reduce(0.0) { $0 + Double(max(0, abs(Int(p[$1]) - Int(p[$1 + 4])) - 8)) } / Double(p.count / 4) }
+        func detail(_ p: [UInt8]) -> Double {
+            guard p.count >= 8 else { return 0 }
+            var total = 0.0
+            for i in stride(from: 0, to: p.count - 8, by: 4) {
+                let diff: Int = abs(Int(p[i]) - Int(p[i + 4]))
+                total += Double(max(0, diff - 8))
+            }
+            return total / Double(p.count / 4)
+        }
         s.settings.dofAmount = 0.001; s.focusDistance = 8
         let sharp = detail(picture(1280, 800))
         s.settings.dofAmount = 1; s.focusDistance = 1

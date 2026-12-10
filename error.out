@@ -1,0 +1,70 @@
+lazyroom % ./build.sh install                                       
+▸ Compiling (release)…
+Building for production...
+~/Documents/lazyroom/Sources/LazyRoom/Render/ChallengeRender.swift:88:17: error: the compiler is unable to type-check this expression in reasonable time; try breaking up the expression into distinct sub-expressions
+ 86 |             if s.shaking > 0 {
+ 87 |                 let t = Float(now.truncatingRemainder(dividingBy: 100))
+ 88 |                 c += SIMD3(sin(t * 71), sin(t * 93) * 0.6 - s.shaking * 2, cos(t * 83)) * (0.02 + 0.03 * s.shaking)
+    |                 `- error: the compiler is unable to type-check this expression in reasonable time; try breaking up the expression into distinct sub-expressions
+ 89 |             }
+ 90 |             // Four loose pieces with gaps between them.
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:353:11: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+351 |         let s = GameState()
+352 |         s.loadDemo()
+353 |         s.update(dt: 0, now: CACurrentMediaTime())
+    |           `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+354 |         r.game = s
+355 |         s.firstPerson = false; s.aspect = 1.6; s.updateCamera()
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:369:47: error: the compiler is unable to type-check this expression in reasonable time; try breaking up the expression into distinct sub-expressions
+367 |         s.rooms[0].items.removeAll { $0.kind.spec.isEffect }
+368 |         s.touchRoom()
+369 |         func detail(_ p: [UInt8]) -> Double { p.count < 8 ? 0 : stride(from: 0, to: p.count - 8, by: 4).reduce(0.0) { $0 + Double(max(0, abs(Int(p[$1]) - Int(p[$1 + 4])) - 8)) } / Double(p.count / 4) }
+    |                                               `- error: the compiler is unable to type-check this expression in reasonable time; try breaking up the expression into distinct sub-expressions
+370 |         s.settings.dofAmount = 0.001; s.focusDistance = 8
+371 |         let sharp = detail(picture(1280, 800))
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:500:19: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+498 |                 for d in swarm(drones, in: g.rooms[0]) { g.drones[d.id + 1000] = DroneState(id: d.id + 1000, owner: 1, pos: d.pos, now: 1e12) }
+499 |                 g.aspect = 1.6
+500 |                 g.update(dt: 0, now: CACurrentMediaTime())
+    |                   `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+501 |                 r.game = g
+502 |                 for (what, fx, dof, scale) in [("effects off", 0, 0, 1), ("ultra", 2, 0, 1), ("ultra + depth of field", 2, 0.7, 1), ("ultra + depth of field at 150%", 2, 0.7, 1.5)] as [(String, Int, Float, Float)] {
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:557:41: warning: capture of 'g' with non-Sendable type 'GameState' in a '@Sendable' closure [#SendableClosureCaptures]
+555 |                 let t = CACurrentMediaTime()
+556 |                 if !w.occlusionState.contains(.visible) { hidden = true }
+557 |                 if k >= 0, steps[k].1 { g.camYaw += 0.004; g.updateCamera(); g.wake() }
+    |                                         `- warning: capture of 'g' with non-Sendable type 'GameState' in a '@Sendable' closure [#SendableClosureCaptures]
+558 |                 guard k < 0 || t - since > 4.5 else { return }
+559 |                 if k >= 0 {
+
+~/Documents/lazyroom/Sources/LazyRoom/Game/GameState.swift:241:13: note: class 'GameState' does not conform to the 'Sendable' protocol
+ 239 | }
+ 240 | 
+ 241 | final class GameState: ObservableObject {
+     |             `- note: class 'GameState' does not conform to the 'Sendable' protocol
+ 242 |     enum Phase: Equatable { case lobby, connecting(String), inRoom }
+ 243 | 
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/FeatureDemo.swift:38:50: warning: using '_' to ignore the result of a Void-returning function is redundant
+ 36 |                 let game = PoolGame(item: table.id, seed: 3)
+ 37 |                 _ = game.join(g.myID, name: "Spencer"); _ = game.join(2, name: "Alex")
+ 38 |                 if game.info.current != g.myID { _ = game.leave(game.info.current); _ = game.join(9, name: "Alex") }
+    |                                                  `- warning: using '_' to ignore the result of a Void-returning function is redundant
+ 39 |                 g.poolInfos[table.id] = game.info
+ 40 |                 g.poolBalls[table.id] = game.info.balls.map(PoolBallState.init)
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/FeatureTest.swift:333:11: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+331 |         me.emote = .none
+332 |         me.pos = .zero
+333 |         s.update(dt: 1.0 / 60, now: CACurrentMediaTime())
+    |           `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+334 |         return (s, me, {})
+335 |     }
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+
+lazyroom %
