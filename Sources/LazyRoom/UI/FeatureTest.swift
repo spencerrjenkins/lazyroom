@@ -27,6 +27,7 @@ enum FeatureTest {
         print("— parkour"); parkour()
         print("— laser tag"); laser()
         print("— computer opponents"); tactics()
+        print("— made-up data"); madeUp(); backups()
         if CommandLine.arguments.contains("--offline") { print(failed == 0 ? "PASSED" : "FAILED (\(failed))"); exit(failed == 0 ? 0 : 1) }
         print("— board game rules"); rules()
         print("— pool table"); pool()
@@ -762,10 +763,10 @@ enum FeatureTest {
         wait(both, 2) { A.currentRoomID == kitchen.id && B.currentRoomID == kitchen.id }
 
         // — Drones.
-        B.client?.send(.spawnProp(room: kitchen.id, prop: Prop(id: 939_393, kind: .droneLauncher, color: RGB(hex: 0x4488FF), pos: [0, 0.2, 0])))
+        B.client?.send(.spawnProp(room: kitchen.id, prop: Prop(id: 939_393, kind: .droneLauncher, color: RGB(hex: 0x4488FF), pos: SIMD3(B.me?.pos.x ?? 0, 0.2, B.me?.pos.z ?? 0))))
         wait(both, 2) { B.propStates[939_393] != nil }
         B.client?.send(.grabProp(939_393))
-        wait(both, 2) { B.propStates[939_393]?.holder == B.myID }
+        expect(wait(both, 2) { B.propStates[939_393]?.holder == B.myID }, "the drone launcher is picked up")
         func burst(_ n: Int) {
             for _ in 0..<n {
                 B.client?.send(.fireDrone(939_393, origin: [0, 1.4, 0], dir: [0, 0.2, 1]))
@@ -780,7 +781,7 @@ enum FeatureTest {
         opts.unlimitedDrones = true
         A.setHouseOptions(opts)
         expect(wait(both, 2) { B.houseOptions.unlimitedDrones }, "the experimental option reaches everyone")
-        burst(8)
+        burst(12)
         wait(both, 0.4) { false }
         let many = B.drones.count
         expect(many > limit, "with it on, drones pile up past the limit (\(many))")
@@ -796,6 +797,7 @@ enum FeatureTest {
 
         // — Laser tag and parkour.
         laserNetwork(A, B)
+        madeUpNetwork(A, B)
         if CommandLine.arguments.contains("--laser-only") { print(failed == 0 ? "PASSED" : "FAILED (\(failed))"); exit(failed == 0 ? 0 : 1) }
 
         // — The chase.

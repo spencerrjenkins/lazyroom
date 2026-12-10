@@ -2,7 +2,8 @@ import SwiftUI
 
 extension Room {
     /// What the numbers in this room's record list are.
-    func formatRecord(_ v: Double) -> String {
+    func formatRecord(_ raw: Double) -> String {
+        let v = raw.clamped(0, kMaxRecordValue)
         if parkour != nil { return "\(Int(v)) m" }
         if laser != nil { return "\(Int(v)) pts" }
         return formatTime(v)
@@ -79,10 +80,10 @@ struct LaserHUD: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if let info = game.laserMatches[room.id] {
+            if let info = game.shownLaser(room.id) {
                 switch info.match.phase {
                 case .lobby: lobby(info)
-                case .countdown: Text("🔫 Get ready…").font(.headline); scores(info)
+                case .countdown: Text("🔫 Get ready…").font(.headline); scores(info); controls(info)
                 case .running: running(info)
                 case .done: results(info)
                 }
@@ -167,6 +168,7 @@ struct LaserHUD: View {
         HStack {
             if mine != nil { Button("Start now") { game.laserGo() } }
             if mine != nil { Button("Leave") { game.leaveLaser() } }
+            if mine != nil, m.organizer == game.myID, m.players.count > 1 { Button("Call it off") { game.endLaser() } }
         }
     }
 
@@ -181,6 +183,27 @@ struct LaserHUD: View {
             Text("You: \(me.score) points · \(me.tags) hits · hit \(me.tagged)×").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         } else {
             Text("You're watching this one.").font(.caption).foregroundStyle(.secondary)
+        }
+        controls(info)
+    }
+
+    /// Getting out of a match, or getting everyone out of it.
+    @ViewBuilder private func controls(_ info: LaserMatchInfo) -> some View {
+        let m = info.match
+        if m.player(game.myID) == nil {
+            Button("Join in") { game.joinLaser(room.id); game.view?.focus(capture: true) }
+                .controlSize(.small)
+                .disabled(m.players.filter { !$0.cpu }.count >= m.config.capacity)
+        } else {
+            HStack(spacing: 8) {
+                Button("Leave") { game.leaveLaser(); game.view?.focus() }.help("Stop playing and watch. The match goes on without you.")
+                if m.organizer == game.myID {
+                    Button("Restart") { game.restartLaser(); game.view?.focus(capture: true) }.help("Everyone back to their start, scores at zero, same map.")
+                    Button("End match") { game.endLaser(); game.view?.focus() }.help("Over for everyone. The scores so far decide it.")
+                }
+            }
+            .controlSize(.small)
+            if game.firstPerson { Text("Esc frees the mouse for these").font(.caption2).foregroundStyle(.secondary) }
         }
     }
 
@@ -217,6 +240,7 @@ struct LaserHUD: View {
         if m.config.teams > 0 { scores(info) }
         LaserScoreboard(match: m, me: game.myID)
         if showRecords { RecordsList(records: room.records, title: "BEST SCORES", format: room.formatRecord) }
+        ResultsButtons(again: m.player(game.myID) == nil ? nil : "Play again", left: info.remaining) { game.restartLaser() }
         Button { showRecords.toggle() } label: { Label("Best scores", systemImage: "trophy") }.controlSize(.small)
     }
 }

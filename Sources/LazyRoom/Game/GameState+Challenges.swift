@@ -113,6 +113,21 @@ enum LaserSfx {
 }
 
 extension GameState {
+    // MARK: Results
+
+    /// What the panels show: a finished game I've put away is as good as gone.
+    func shownRace(_ rid: UInt32) -> RaceInfo? { races[rid].flatMap { $0.race.phase == .done && skippedResults.contains(rid) ? nil : $0 } }
+    func shownLaser(_ rid: UInt32) -> LaserMatchInfo? { laserMatches[rid].flatMap { $0.match.phase == .done && skippedResults.contains(rid) ? nil : $0 } }
+
+    var showingResults: Bool { shownRace(currentRoomID)?.race.phase == .done || shownLaser(currentRoomID)?.match.phase == .done }
+
+    func skipResults() {
+        guard showingResults else { return }
+        skippedResults.insert(currentRoomID)
+        client?.send(.skipResults(currentRoomID))
+        wake()
+    }
+
     // MARK: Shared
 
     func resetChallengeState() {
@@ -123,6 +138,7 @@ extension GameState {
         laserPopup = nil
         laserTrigger = false
         dismissedLaser.removeAll()
+        skippedResults.removeAll()
         clockOffset = 0
     }
 
@@ -317,7 +333,14 @@ extension GameState {
         dismissedLaser.insert(rid)
     }
 
-    func leaveLaser() { client?.send(.laserLeave(currentRoomID)) }
+    func leaveLaser() {
+        let playing = laserPlaying
+        client?.send(.laserLeave(currentRoomID))
+        laserTrigger = false
+        if playing { note("You left the match. Watch, join in again, or pick another room.") }
+    }
+    func endLaser() { client?.send(.laserEnd(currentRoomID)) }
+    func restartLaser() { client?.send(.laserRestart(currentRoomID)) }
     func laserGo() { client?.send(.laserGo(currentRoomID)) }
     func newLaserMap() { client?.send(.laserNewMap(currentRoomID)) }
 
@@ -403,8 +426,10 @@ extension GameState {
     }
 
     func laserChanged(_ rid: UInt32, _ new: LaserMatch?) {
+        guard rooms.contains(where: { $0.id == rid }) || new == nil else { return }
         let old = laserMatches[rid]?.match
         laserMatches[rid] = new.map { LaserMatchInfo(match: $0, received: raceClock()) }
+        if new?.phase != .done { skippedResults.remove(rid) }
         enforceEditLock()
         defer { wake() }
         guard let new else { if rid == currentRoomID { laserTrigger = false }; return }
@@ -415,13 +440,11 @@ extension GameState {
             if new.organizer == myID {
                 addSystem("🔫 You started laser tag! Everyone's been invited; it begins in \(Int(kLaserLobbySeconds)) seconds.")
             } else {
-                addSystem("🔫 \(new.organizerName) is starting laser tag in \(place)! Hit Join to play.")
-                Sfx.play("Glass")
-                NSApp?.requestUserAttention(.informationalRequest)
+                alert("🔫 \(new.organizerName) is starting laser tag in \(place)! Hit Join to play.")
             }
         }
         guard rid == currentRoomID, mine else { return }
-        if new.phase == .countdown, old?.phase == .lobby { Sfx.play("Tink") }
+        if new.phase == .countdown, old?.phase != .countdown { Sfx.play("Tink") }
         if new.phase == .running, old?.phase == .countdown { Sfx.play("Hero"); addSystem("🔫 GO! Click to fire.") }
         if new.phase == .done, old?.phase == .running {
             laserTrigger = false

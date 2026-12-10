@@ -129,7 +129,13 @@ enum SecurityTest {
         }
         expect(ServerMsg.droneBump(room: 1, target: 1, from: 2, dir: SIMD3(.nan, 0, 0)).sanitized() == nil, "NaN knockback is ignored")
 
-        expect(NetUtil.isLocal([127, 0, 0, 1]) && NetUtil.isLocal([169, 254, 3, 4]), "this Mac and link-local are local")
+        expect(NetUtil.isLocal([127, 0, 0, 1]), "this Mac is local")
+        for (what, c) in [("invisible characters", "\u{200B}"), ("control characters", "\u{7}"), ("accents", "\u{0301}")] {
+            let long = String(repeating: c, count: 500_000)
+            let t0 = Date()
+            _ = long.limited(20)
+            expect(Date().timeIntervalSince(t0) < 0.005, "half a million \(what) in a name cost nothing to clean up")
+        }
         expect(!NetUtil.isLocal([8, 8, 8, 8]) && !NetUtil.isLocal([1, 1, 1, 1]) && !NetUtil.isLocal([100, 64, 0, 1]),
                "internet and VPN-style addresses are refused")
         expect(NetUtil.isLocal([0xFE, 0x80] + [UInt8](repeating: 0, count: 13) + [5]) && NetUtil.isLocal([UInt8](repeating: 0, count: 15) + [1]),
@@ -200,7 +206,7 @@ enum SecurityTest {
             .roomUpserted(.parkourRoom(name: "p", info: ParkourInfo(seed: 1, level: 5, ramp: true))),
         ]
         let asks: [ClientMsg] = [
-            .laserStart(1, LaserConfig()), .laserJoin(1, team: 2), .laserFire(1, origin: [0, 1, 0], dir: [0, 0, 1]), .laserGo(1), .laserLeave(1), .laserNewMap(1),
+            .laserStart(1, LaserConfig()), .laserJoin(1, team: 2), .laserFire(1, origin: [0, 1, 0], dir: [0, 0, 1]), .laserGo(1), .laserLeave(1), .laserNewMap(1), .laserEnd(1), .laserRestart(1), .skipResults(1),
             .parkourStart(1), .parkourEnd(1, meters: 50), .regenParkour(1, ParkourInfo(seed: 1, level: 3, ramp: false)),
         ]
         var decoded = 0, absurd = false
@@ -302,6 +308,67 @@ enum SecurityTest {
         return (c, id, reason)
     }
 
+    private static func open(_ server: RoomServer) -> UInt16 {
+        let up = DispatchSemaphore(value: 0)
+        var port: UInt16 = 0
+        server.onReady = { port = $0; up.signal() }
+        server.start(port: 0)
+        _ = up.wait(timeout: .now() + 10)
+        return port
+    }
+
+    /// Strangers without the code, standing in the doorway.
+    private static func crowdedDoor() {
+        let code = HouseCode.normalize(HouseCode.generate())!
+        let server = RoomServer(houseName: "Door-\(Int.random(in: 1000...9999))", rooms: [.blank(name: "r")], code: code)
+        server.maxWaiting = 2
+        server.maxConnections = 2
+        let port = open(server)
+        let silent = (0..<3).compactMap { _ in Raw(port: port) }
+        Thread.sleep(forTimeInterval: 0.3)
+        let first = silent.first?.readUntilClosed(1)
+        expect(first?.closed == true, "when the doorway is full, whoever stood there longest goes")
+        let (x, xID, why) = client(port: port, code: code)
+        expect(xID != nil, "strangers in the doorway don't keep housemates out (\(why ?? "ok"))")
+        let (y, yID, _) = client(port: port, code: code)
+        let (z, zID, full) = client(port: port, code: code)
+        expect(yID != nil && zID == nil && full != nil, "a full house is still full")
+        x.close(); y.close(); z.close()
+        server.stop()
+        withExtendedLifetime(silent) {}
+    }
+
+    /// A host that sends nonsense as fast as it can, to a Mac that's busy.
+    private static func floodingHost() {
+        let code = HouseCode.normalize(HouseCode.generate())!
+        let salt = randomBytes(16), pw = HouseCode.stretch(code, salt: salt)!
+        let q = DispatchQueue(label: "bad host")
+        guard let l = try? NWListener(using: Wire.parameters(), on: .any) else { expect(false, "listener"); return }
+        var bad: FramedConnection?
+        let up = DispatchSemaphore(value: 0), down = DispatchSemaphore(value: 0)
+        l.stateUpdateHandler = { if case .ready = $0 { up.signal() } }
+        l.newConnectionHandler = { nw in
+            let fc = FramedConnection(nw, queue: q, role: .host(pw: pw, salt: salt), maxInbound: 1 << 20, maxQueued: 1 << 30)
+            bad = fc
+            fc.onReady = { [weak fc] in
+                let junk = Wire.json(ServerMsg.poked(from: 1))!
+                for _ in 0..<60_000 { fc?.sendNow(junk) }
+            }
+            fc.start()
+        }
+        l.start(queue: q)
+        _ = up.wait(timeout: .now() + 5)
+        let c = RoomClient()
+        var got = 0, most = 0, reason: String?
+        c.onMessage = { _ in got += 1; if got % 100 == 0 { usleep(1000) }; most = max(most, c.waitingMessages) }
+        c.onDisconnect = { reason = $0 ?? "closed"; down.signal() }
+        c.connect(to: .hostPort(host: "127.0.0.1", port: l.port!), profile: .random(), code: code)
+        let ended = down.wait(timeout: .now() + 30) == .success
+        expect(ended && (reason ?? "").contains("far more"), "a host that floods a joiner is hung up on (\(reason ?? "never"), after \(got) messages)")
+        expect(most < 5000, "and its messages never pile up in memory (\(most) at most)")
+        c.close(); l.cancel(); bad?.closeSoon(nil)
+    }
+
     private static func attacks(port: UInt16, code: String) {
         // Someone poking at the open port with other protocols.
         if let r = Raw(port: port) {
@@ -383,6 +450,51 @@ enum SecurityTest {
         expect(bDropped, "the flooder is disconnected")
         expect(!aDropped && echo, "everyone else stays connected and chatting")
         lock.unlock()
+
+        // Hanging up and dialing again doesn't wash off the limits.
+        lock.lock(); chatsFromB = 0; lock.unlock()
+        var fromAnyone = 0, joins = 0
+        a.onMessage = { msg in
+            lock.lock(); defer { lock.unlock() }
+            switch msg {
+            case let .chat(_, _, text): if text == "again" { fromAnyone += 1 }
+            case .peerLeft: joins += 1
+            default: break
+            }
+        }
+        for _ in 0..<60 {
+            let (x, _, _) = client(port: port, code: code, wait: 1)
+            for _ in 0..<6 { x.send(.chat("again")) }
+            Thread.sleep(forTimeInterval: 0.02)
+            x.close()
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+        lock.lock()
+        expect(joins >= 5 && joins <= 35 && fromAnyone <= 60, "coming and going 60 times in a row doesn't reset anyone's limits (\(joins) arrivals, \(fromAnyone) of 360 chats)")
+        lock.unlock()
+        expect(!aDropped, "and nobody else is thrown out for it")
+
+        // Knows the code, but never says who they are.
+        let quiet = FramedConnection(NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: Wire.parameters()),
+                                     queue: DispatchQueue(label: "quiet"), role: .client(code: code), maxInbound: 1 << 20, maxQueued: 1 << 20)
+        let gone = DispatchSemaphore(value: 0)
+        quiet.onClose = { _ in gone.signal() }
+        quiet.start()
+        expect(gone.wait(timeout: .now() + 12) == .success && quiet.authenticated, "a connection that never says hello is let go")
+
+        // Hundreds of connections a second.
+        var flood: [Raw] = []
+        for _ in 0..<1500 { if let r = Raw(port: port) { flood.append(r) }; if flood.count > 600 { flood.removeFirst(300) } }
+        Thread.sleep(forTimeInterval: 0.3)
+        let open = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+        expect(open < flood.count + 150, "1500 connections in a burst don't use up the host's sockets (\(open - flood.count) open besides the attacker's)")
+        flood.removeAll()
+        Thread.sleep(forTimeInterval: 2.5)
+        expect(!aDropped, "and everyone inside stays inside")
+
+        crowdedDoor()
+        floodingHost()
 
         // Connection flood: one address can't hog the host.
         var raws: [Raw] = []

@@ -88,6 +88,10 @@ enum ClientMsg: Codable {
     case laserGo(UInt32)                         // don't wait out the lobby
     case laserFire(UInt32, origin: SIMD3<Float>, dir: SIMD3<Float>)
     case laserNewMap(UInt32)
+    case laserEnd(UInt32)                        // the organizer: it's over, for everyone
+    case laserRestart(UInt32)                    // same people, same map, from zero
+    // Races, chases and laser tag: done reading the results
+    case skipResults(UInt32)
     // Parkour
     case parkourStart(UInt32)
     case parkourEnd(UInt32, meters: Float)
@@ -443,7 +447,9 @@ final class FramedConnection {
                 self.everReady = true
                 self.beginHandshake()
             case .waiting: self.close(Self.unreachable)
-            case .failed(let err): self.close(self.everReady ? err.localizedDescription : Self.unreachable)
+            case .failed(let err):
+                if !self.isClient, !self.authenticated, self.hostProof != nil { self.failedAuth = true }
+                self.close(self.everReady ? err.localizedDescription : Self.unreachable)
             case .cancelled: self.close(nil)
             default: break
             }
@@ -573,8 +579,16 @@ final class FramedConnection {
             }
             if complete { self.close("The host closed the connection (they may have quit or left)."); return }
             if let error { self.close(error.localizedDescription); return }
-            self.receive()
+            self.receiveWhenReady()
         }
+    }
+
+    /// Reads no faster than the game can keep up with: what isn't read waits with the sender.
+    var backlogged: (() -> Bool)?
+    private func receiveWhenReady() {
+        guard !closed else { return }
+        guard backlogged?() == true else { receive(); return }
+        queue.asyncAfter(deadline: .now() + 0.008) { [weak self] in self?.receiveWhenReady() }
     }
 
     private func parse() {
@@ -616,7 +630,8 @@ final class FramedConnection {
         }
         channel = ch
         guard plain.count - 1 <= maxInbound else { close("Bad data from peer."); return }
-        if let kind = FrameKind(rawValue: first) { onFrame?(kind, plain.subdata(in: 1..<plain.count)) }
+        guard let kind = FrameKind(rawValue: first) else { close("Bad data from peer."); return }
+        onFrame?(kind, plain.subdata(in: 1..<plain.count))
     }
 
     // MARK: Sending
@@ -727,7 +742,7 @@ extension ServerMsg {
             return .mazeRace(room: room, race: r.map(race))
         case let .mazeRecords(room, records):
             let rs = records.filter { $0.seconds.isFinite && $0.seconds > 0 }.prefix(kMaxRecords).map {
-                MazeRecord(name: $0.name.limited(24), seconds: min($0.seconds, 100_000), race: $0.race)
+                MazeRecord(name: $0.name.limited(24), seconds: min($0.seconds, kMaxRecordValue), race: $0.race)
             }
             return .mazeRecords(room: room, records: Array(rs))
         case let .droneBump(room, target, from, dir):

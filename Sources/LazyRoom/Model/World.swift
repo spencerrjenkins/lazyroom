@@ -5,6 +5,7 @@ let kWallHeight: Float = 2.8
 let kRoomSizeRange: ClosedRange<Float> = 4...30
 let kMaxItemsPerRoom = 1000   // a large maze uses ~450, a large laser tag map ~600
 let kMaxRooms = 20
+let kMaxRecordValue: Double = 100_000
 
 struct RoomItem: Codable, Equatable, Identifiable {
     var id: UInt32
@@ -29,8 +30,9 @@ struct RoomItem: Codable, Equatable, Identifiable {
 
     func sanitized() -> RoomItem {
         var i = self
-        i.x = x.isFinite ? x : 0
-        i.z = z.isFinite ? z : 0
+        // No room is anywhere near this big; numbers that don't fit in an Int crash the pathfinder.
+        i.x = x.isFinite ? min(max(x, -60), 60) : 0
+        i.z = z.isFinite ? min(max(z, -60), 60) : 0
         i.rot = rot & 3
         i.color = color.sanitized()
         return i
@@ -135,13 +137,18 @@ struct Room: Codable, Equatable, Identifiable {
         r.props = Array(props.filter { seen.insert($0.id).inserted }.prefix(kMaxPropsPerRoom))
         if !keepHolders { for i in r.props.indices { r.props[i].holder = 0 } }
         r.records = Array(records.filter { $0.seconds.isFinite && $0.seconds > 0 }.prefix(kMaxRecords))
-        for i in r.records.indices { r.records[i].name = r.records[i].name.limited(24) }
-        if let m = maze {
+        for i in r.records.indices {
+            r.records[i].name = r.records[i].name.limited(24)
+            r.records[i].seconds = min(r.records[i].seconds, kMaxRecordValue)
+        }
+        // One kind of challenge per room: each would otherwise regenerate the map under the other.
+        if laser != nil { r.arena = nil; r.maze = nil } else if arena != nil { r.maze = nil }
+        if let m = r.maze {
             // Size comes from the grid; reject anything that doesn't fit the room size limits.
             let w = Float(m.cols) * kMazeCell, d = Float(m.rows) * kMazeCell
             if kRoomSizeRange.contains(w) && kRoomSizeRange.contains(d) { r.width = w; r.depth = d } else { r.maze = nil }
         }
-        if let a = arena {
+        if let a = r.arena {
             let s = Float(a.size)
             if kRoomSizeRange.contains(s) { r.width = s; r.depth = s } else { r.arena = nil }
         }
@@ -153,6 +160,15 @@ struct Room: Codable, Equatable, Identifiable {
             r.width = 8; r.depth = 8
         }
         r.apply(r.settings)
+        return r
+    }
+
+    /// Furniture and toys are looked up by id alone, house-wide: a room from outside can't bring ids that
+    /// are already in use (by a pool table being played on, say).
+    func withFreshIDs(avoiding taken: (_ id: UInt32) -> Bool) -> Room {
+        var r = self
+        for i in r.items.indices where taken(r.items[i].id) { r.items[i].id = randomID() }
+        for i in r.props.indices where taken(r.props[i].id) { r.props[i].id = randomID() }
         return r
     }
 

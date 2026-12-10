@@ -282,7 +282,7 @@ struct ChaseHUD: View {
     @ViewState private var showRecords = false
 
     var body: some View {
-        let race = game.races[room.id]
+        let race = game.shownRace(room.id)
         VStack(spacing: 6) {
             Text("👹 \(room.name)").font(.headline)
             if let race {
@@ -343,6 +343,7 @@ struct ChaseHUD: View {
                 .font(.callout)
                 .frame(width: 220)
             }
+            ResultsButtons(again: "Run again", left: info.remaining) { game.startRace() }
         }
     }
 }

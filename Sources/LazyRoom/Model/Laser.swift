@@ -5,7 +5,7 @@ let kLaserMaxPlayers = 20
 let kLaserMatchSeconds: Double = 300
 let kLaserLobbySeconds: Double = 20
 let kLaserResultsSeconds: Double = 25
-let kLaserPlayerDown: Double = 10
+let kLaserPlayerDown: Double = 5
 let kLaserBaseDown: Double = 30
 let kLaserBasePoints = 50
 let kLaserBaseHitsToWin = 3
@@ -316,6 +316,8 @@ enum LaserMapGenerator {
                 for i in cells.indices { dist[i] = min(dist[i], simd_distance_squared(cells[i], cells[next])) }
                 next = dist.indices.max { dist[$0] < dist[$1] } ?? 0
             }
+            // (Only in a walled-in map somebody made by hand: no cell was picked. Never an empty list.)
+            if picked.isEmpty { picked = [grid.center(first)] }
             return [picked.map { pose($0, toward: .zero) }]
         }
         return baseSpots(teams: c.teams, size: room.laser?.size ?? 30).map { b in

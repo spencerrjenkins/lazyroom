@@ -21,6 +21,7 @@ struct LaserHostState {
     var baseBoxes: [LaserBaseTarget] = []
     var dirty = false
     var lastSent: Double = 0
+    var skipped = Set<UInt32>()     // who's done reading the results
 }
 
 /// Someone on a parkour run, as far as the host has seen.
@@ -44,10 +45,16 @@ extension RoomServer {
         let config = raw.sanitized()
         // The map has to have this many bases, and fit this many people.
         if rooms[ri].laser!.teams != config.teams || rooms[ri].laser!.size != LaserMapGenerator.size(for: config) { newLaserMap(ri, for: config) }
-        let room = rooms[ri]
+        lasers[rid] = freshLaser(rooms[ri], config, organizer: c, players: [LaserPlayer(id: c.id, name: c.info!.profile.name, team: config.teams == 0 ? -1 : 0)])
+        broadcastLaser(rid)
+        scheduleLaser(rid)
+    }
+
+    /// A match that hasn't begun, in a room whose map fits it.
+    private func freshLaser(_ room: Room, _ config: LaserConfig, organizer: Client, players: [LaserPlayer]) -> LaserHostState {
         laserToken += 1
         var st = LaserHostState(
-            match: LaserMatch(phase: .lobby, organizer: c.id, organizerName: c.info!.profile.name, config: config,
+            match: LaserMatch(phase: .lobby, organizer: organizer.id, organizerName: organizer.info!.profile.name, config: config,
                               bases: [], teamScores: [Int](repeating: 0, count: config.teams), remaining: kLaserLobbySeconds),
             phaseEnd: now + kLaserLobbySeconds, token: laserToken,
             grid: NavGrid(room: room, clearance: 0.3, cell: 0.3), boxes: LaserMath.boxes(room), half: SIMD2(room.width / 2, room.depth / 2))
@@ -55,10 +62,37 @@ extension RoomServer {
             st.match.bases.append(LaserBaseState(team: t, item: b.id, hitsBy: [Int](repeating: 0, count: config.teams)))
             st.baseBoxes.append(LaserBaseTarget(team: t, lo: b.aabb.lo, hi: b.aabb.hi, down: false))
         }
-        st.match.players = [LaserPlayer(id: c.id, name: c.info!.profile.name, team: config.teams == 0 ? -1 : 0)]
-        lasers[rid] = st
-        broadcastLaser(rid)
-        scheduleLaser(rid)
+        st.match.players = players
+        return st
+    }
+
+    /// Over, for everyone. Only whoever organized it can do that to the others; if they leave, it's the next person's call.
+    func laserEnd(_ c: Client, _ rid: UInt32) {
+        guard c.info?.roomID == rid, let st = lasers[rid], st.match.organizer == c.id, st.match.player(c.id) != nil else { return }
+        switch st.match.phase {
+        case .running:
+            finishLaser(rid, verdict: "\(c.info!.profile.name) ended the match early.")
+        case .lobby, .countdown:
+            sendRoomMessage(rid, .notice("🔫 \(c.info!.profile.name) called off the match."))
+            cancelLaser(rid)
+        case .done:
+            break
+        }
+    }
+
+    /// Straight back to 3-2-1 with the same people, teams and map. Mid-match that's up to the organizer;
+    /// from the results, anyone who played can ask for another.
+    func laserRestart(_ c: Client, _ rid: UInt32) {
+        guard c.info?.roomID == rid, let st = lasers[rid], let room = room(rid), st.match.player(c.id) != nil,
+              st.match.phase == .done || (st.match.organizer == c.id && st.match.phase != .lobby) else { return }
+        let people = st.match.players.filter { !$0.cpu && clients[$0.id]?.info?.roomID == rid }
+            .map { LaserPlayer(id: $0.id, name: $0.name, team: $0.team) }
+        let again = st.match.phase == .done
+        cancelLaser(rid)
+        let fresh = freshLaser(room, st.match.config, organizer: c, players: people)
+        lasers[rid] = fresh
+        sendRoomMessage(rid, .notice(again ? "🔫 \(c.info!.profile.name) wants another round!" : "🔫 \(c.info!.profile.name) restarted the match."))
+        advanceLaser(rid, token: fresh.token)
     }
 
     func newLaserMap(_ ri: Int, for config: LaserConfig) {
@@ -276,8 +310,7 @@ extension RoomServer {
         guard var st = lasers[rid], let gone = st.match.player(id) else { return }
         if st.match.phase == .done { return }                    // they keep their line in the results
         st.match.players.removeAll { $0.id == id }
-        st.downUntil[id] = nil
-        st.trail[id] = nil
+        st.trail[id] = nil                                       // (not downUntil: leaving and rejoining doesn't fix a blaster)
         let people = st.match.players.filter { !$0.cpu }
         guard let first = people.first else { lasers[rid] = st; cancelLaser(rid); return }   // nobody's playing any more
         if st.match.organizer == id { st.match.organizer = first.id; st.match.organizerName = first.name }

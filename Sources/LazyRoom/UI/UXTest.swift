@@ -489,7 +489,10 @@ enum UXTest {
             return
         }
         let rid = g.currentRoomID
-        switch Int.random(in: 0..<16, using: &rng) {
+        switch Int.random(in: 0..<19, using: &rng) {
+        case 16: if chance(0.5) { g.endLaser(); p.did("laser end") }
+        case 17: if chance(0.5) { g.restartLaser(); p.did("laser restart") }
+        case 18: g.skipResults(); g.client?.send(.skipResults(rid)); p.did("skip results")
         case 0, 1:
             var c = LaserConfig()
             c.teams = pick([0, 1, 2, 3, 4, 9, -1]); c.perTeam = pick([1, 2, 5, 10, 999, -3]); c.solo = pick([0, 2, 8, 20, 10_000]); c.fill = chance(0.8); c.skill = pick([0, 1, 2, 77])

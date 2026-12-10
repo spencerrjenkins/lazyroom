@@ -74,6 +74,22 @@ extension RoomServer {
         return room.isChallenge ? .layout : .none
     }
 
+    // MARK: Results
+
+    /// Everyone puts the results away for themselves; once nobody in the room is still reading, they're gone.
+    func skipResults(_ c: Client, _ rid: UInt32) {
+        guard c.info?.roomID == rid else { return }
+        if races[rid]?.race.phase == .done { races[rid]!.skipped.insert(c.id) }
+        if lasers[rid]?.match.phase == .done { lasers[rid]!.skipped.insert(c.id) }
+        clearReadResults(rid)
+    }
+
+    func clearReadResults(_ rid: UInt32) {
+        let here = clients.values.filter { $0.info?.roomID == rid }.map(\.id)
+        if let r = races[rid], r.race.phase == .done, !r.skipped.isEmpty, here.allSatisfy(r.skipped.contains) { cancelRace(rid) }
+        if let l = lasers[rid], l.match.phase == .done, !l.skipped.isEmpty, here.allSatisfy(l.skipped.contains) { cancelLaser(rid) }
+    }
+
     // MARK: Someone left
 
     func leftRoom(_ c: Client) {
@@ -133,7 +149,7 @@ extension RoomServer {
         case .recallAllDrones:
             removeDrones()
         case let .soloRun(rid, running):
-            guard info.roomID == rid else { return }
+            guard info.roomID == rid, !running || room(rid)?.hasCourse == true else { return }     // it locks the room
             let changed = running ? soloRunners[rid, default: []].insert(c.id).inserted : soloRunners[rid]?.remove(c.id) != nil
             if changed { broadcast(.soloRunners(room: rid, ids: Array(soloRunners[rid] ?? []))) }
 
@@ -241,6 +257,9 @@ extension RoomServer {
             if let st = lasers[rid], st.match.phase == .lobby, st.match.player(c.id) != nil { advanceLaser(rid, token: st.token) }
         case let .laserFire(rid, origin, dir): laserFire(c, rid, origin, dir)
         case .laserNewMap(let rid): laserNewMap(c, rid)
+        case .laserEnd(let rid): laserEnd(c, rid)
+        case .laserRestart(let rid): laserRestart(c, rid)
+        case .skipResults(let rid): skipResults(c, rid)
 
         case .parkourStart(let rid): startParkour(c, rid)
         case let .parkourEnd(rid, meters): if parkourRuns[c.id]?.room == rid { endParkour(c.id, meters: meters) }
@@ -429,6 +448,8 @@ extension RoomServer {
     func poolJoin(_ c: Client, _ item: UInt32) {
         guard let info = c.info, let ri = rooms.firstIndex(where: { $0.id == info.roomID }),
               rooms[ri].items.contains(where: { $0.id == item && $0.kind == .poolTable }) else { return }
+        // One table each: a rolling table costs the host real work.
+        for other in Array(poolGames.keys) where other != item && poolGames[other]?.info.players.contains(c.id) == true { poolLeave(c.id, other) }
         let g = poolGames[item] ?? PoolGame(item: item, seed: hostRNG.next())
         poolGames[item] = g
         poolRooms[item] = rooms[ri].id
@@ -456,18 +477,14 @@ extension RoomServer {
         guard poolActive else { return }
         struct Job { var item: UInt32; var rid: UInt32; var game: PoolGame; var world: PoolWorld }
         var jobs: [Job] = []
+        var solids: [UInt32: [(id: UInt32, lo: SIMD3<Float>, hi: SIMD3<Float>, label: String)]] = [:]     // per room, once
         for (item, g) in poolGames where g.rolling {
             guard let rid = poolRooms[item], let ri = rooms.firstIndex(where: { $0.id == rid }),
                   let table = rooms[ri].items.first(where: { $0.id == item }) else { continue }
             var boxes: [(lo: SIMD3<Float>, hi: SIMD3<Float>, label: String)] = []
-            for it in rooms[ri].items where it.kind.spec.solid {
-                let bb = it.aabb
-                if it.id == item {
-                    boxes.append((bb.lo, SIMD3(bb.hi.x, kPoolFeltY - 0.08, bb.hi.z), ""))
-                } else {
-                    boxes.append((bb.lo, bb.hi, it.kind.spec.label.lowercased()))
-                }
-            }
+            let here = solids[rid] ?? rooms[ri].items.filter { $0.kind.spec.solid }.map { ($0.id, $0.aabb.lo, $0.aabb.hi, $0.kind.spec.label.lowercased()) }
+            solids[rid] = here
+            for b in here { boxes.append(b.id == item ? (b.lo, SIMD3(b.hi.x, kPoolFeltY - 0.08, b.hi.z), "") : (b.lo, b.hi, b.label)) }
             let sim = simRoom(ri)
             jobs.append(Job(item: item, rid: rid, game: g, world: PoolWorld(
                 item: table, roomHalf: sim.half, boxes: boxes,

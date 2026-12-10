@@ -353,7 +353,7 @@ struct MazeHUD: View {
     @ViewState private var showRecords = false
 
     var body: some View {
-        let race = game.races[room.id]
+        let race = game.shownRace(room.id)
         VStack(spacing: 6) {
             HStack(spacing: 10) {
                 Text("🧩 \(room.name)").font(.headline)
@@ -439,7 +439,29 @@ struct MazeHUD: View {
                 .font(.callout)
                 .frame(width: 220)
             }
+            ResultsButtons(again: "Race again", left: info.remaining) { game.startRace() }
         }
+    }
+}
+
+/// Under every score screen: on to the next thing without waiting for it to go away by itself.
+struct ResultsButtons: View {
+    @EnvironmentObject var game: GameState
+    let again: String?
+    let left: (Double) -> Double
+    var play: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let again { Button(again) { play(); game.view?.focus(capture: true) }.buttonStyle(.borderedProminent) }
+            Button { game.skipResults(); game.view?.focus() } label: {
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                    Text("Skip (X) · \(max(0, Int(left(raceClock()).rounded(.up))))").monospacedDigit()
+                }
+            }
+            .help("Closes the results and goes back to setting up the next game. Only for you; the others can keep reading.")
+        }
+        .padding(.top, 4)
     }
 }
 

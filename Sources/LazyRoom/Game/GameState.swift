@@ -235,7 +235,7 @@ enum Key {
     static let space: UInt16 = 49, ret: UInt16 = 36, esc: UInt16 = 53, del: UInt16 = 51, fwdDel: UInt16 = 117
     static let e: UInt16 = 14, r: UInt16 = 15, b: UInt16 = 11, v: UInt16 = 9
     static let one: UInt16 = 18, two: UInt16 = 19, three: UInt16 = 20
-    static let g: UInt16 = 5, f: UInt16 = 3, t: UInt16 = 17, q: UInt16 = 12, m: UInt16 = 46
+    static let x: UInt16 = 7, g: UInt16 = 5, f: UInt16 = 3, t: UInt16 = 17, q: UInt16 = 12, m: UInt16 = 46
 }
 
 final class GameState: ObservableObject {
@@ -386,6 +386,7 @@ final class GameState: ObservableObject {
     // Laser tag.
     @Published var laserMatches: [UInt32: LaserMatchInfo] = [:]   // by room
     @Published var dismissedLaser = Set<UInt32>()
+    @Published var skippedResults = Set<UInt32>()     // rooms whose results I'm done with
     @Published var laserPopup: LaserPopup?
     var laserBeams: [LaserBeam] = []
     var laserTrigger = false
@@ -591,6 +592,7 @@ final class GameState: ObservableObject {
             rebuildAvatars()
             snapCamera()
             phase = .inRoom
+            if persistWorld { WorldStore.houseEntered() }
             PowerClaim.hold()
             addSystem("Welcome to \(house)! WASD or click to walk, drag to look around, V for first person, Return to chat.")
             roomEntered()
@@ -647,6 +649,7 @@ final class GameState: ObservableObject {
             rooms.removeAll { $0.id == id }
             races[id] = nil
             laserMatches[id] = nil
+            skippedResults.remove(id)
             if id == currentRoomID { roomVanished() }
             saveWorldSoon()
         case let .itemUpserted(rid, item):
@@ -669,7 +672,9 @@ final class GameState: ObservableObject {
             if old == nil && peers.count >= 512 { return }
             peers[p.id] = p
             if p.id == myID {
+                let mine = profile.name
                 profile = p.profile
+                profile.name = mine          // the host may call me "Alex (2)"; that's for this house only
                 if old?.roomID != p.roomID {
                     currentRoomID = p.roomID
                     selectedItemID = nil
@@ -709,12 +714,7 @@ final class GameState: ObservableObject {
         case .poked(let from):
             let name = peers[from]?.profile.name ?? "Someone"
             // However many pokes arrive, bounce the Dock icon and chime at most every 10 s.
-            let now = CACurrentMediaTime()
-            guard now - lastPokeAlert > 10 else { return }
-            lastPokeAlert = now
-            addSystem("👉 \(name) poked you!")
-            Sfx.play("Glass")
-            NSApp?.requestUserAttention(.informationalRequest)
+            alert("👉 \(name) poked you!")
             jump()
         case let .propUpserted(rid, prop):
             guard let ri = rooms.firstIndex(where: { $0.id == rid }) else { return }
@@ -761,8 +761,10 @@ final class GameState: ObservableObject {
                 bursts.append(Burst(pos: at + SIMD3(0, 1.3, 0), color: st.dish?.kind.mainColor ?? st.color, start: CACurrentMediaTime()))
             }
         case let .mazeRace(rid, race):
+            guard rooms.contains(where: { $0.id == rid }) || race == nil else { return }
             let old = races[rid]?.race
             if let race { races[rid] = RaceInfo(race: race, received: raceClock()) } else { races[rid] = nil }
+            if race?.phase != .done { skippedResults.remove(rid) }
             raceChanged(rid, old: old, new: race)
         case let .mazeRecords(rid, records):
             guard let i = rooms.firstIndex(where: { $0.id == rid }) else { return }
@@ -852,10 +854,8 @@ final class GameState: ObservableObject {
                 addSystem(isArena ? "👹 You started a chase! Everyone's been invited; it begins in \(Int(kRaceLobbySeconds)) seconds."
                                   : "🏁 You started a race! Everyone's been invited; it begins in \(Int(kRaceLobbySeconds)) seconds.")
             } else {
-                addSystem(isArena ? "👹 \(new.organizerName) is starting a chase in \(roomName)! Hit Join to run for your life."
-                                  : "🏁 \(new.organizerName) is starting a maze race in \(roomName)! Hit Join to race.")
-                Sfx.play("Glass")
-                NSApp?.requestUserAttention(.informationalRequest)
+                alert(isArena ? "👹 \(new.organizerName) is starting a chase in \(roomName)! Hit Join to run for your life."
+                              : "🏁 \(new.organizerName) is starting a maze race in \(roomName)! Hit Join to race.")
             }
         }
         if new.phase == .countdown && old?.phase != .countdown && mine && rid == currentRoomID {
@@ -923,6 +923,17 @@ final class GameState: ObservableObject {
         mazeTimer = t
         // A timed run locks the course for everyone until it ends.
         if wasRunning != isRunning { client?.send(.soloRun(room: currentRoomID, running: isRunning)) }
+    }
+
+    /// Something worth a chime and a bounce in the Dock. However many arrive, from whomever and about
+    /// whatever, that happens at most every 10 s. (Invitations themselves still show up on screen.)
+    func alert(_ text: String) {
+        let now = CACurrentMediaTime()
+        guard now - lastPokeAlert > 10 else { return }
+        lastPokeAlert = now
+        addSystem(text)
+        Sfx.play("Glass")
+        NSApp?.requestUserAttention(.informationalRequest)
     }
 
     /// A system message, but not the same one over and over.

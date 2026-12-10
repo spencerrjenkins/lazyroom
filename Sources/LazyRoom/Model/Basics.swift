@@ -3,7 +3,7 @@ import SwiftUI
 import simd
 
 /// Protocol version; clients and hosts must match.
-let kProtocolVersion = 5   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit, 4: real jumps, stances, computers, pool, cooking, cats, chase arenas, 5: parkour, laser tag, CPU players
+let kProtocolVersion = 6   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit, 4: real jumps, stances, computers, pool, cooking, cats, chase arenas, 5: parkour, laser tag, CPU players, 6: skipping results, ending and restarting laser tag
 let kDefaultPort: UInt16 = 47474
 let kServiceType = "_lazyroom._tcp"
 
@@ -99,12 +99,30 @@ extension String {
     ///  - no pile-ups of combining marks ("Zalgo" text), which are slow to lay out and draw
     ///    far outside their line. Emoji sequences (ZWJ, skin tones, variation selectors,
     ///    flag tags) are kept intact.
-    func limited(_ n: Int) -> String {
+    func limited(_ n: Int) -> String { cleaned(n) }
+
+    /// What a name looks like, roughly: without case, accents, spaces, invisible characters or which alphabet it's from.
+    var lookalikeKey: String {
+        let swapped = String(lowercased().map { Self.twins[$0] ?? $0 })
+        let latin = (swapped.applyingTransform(.toLatin, reverse: false) ?? swapped).folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        let blanks: Set<UInt32> = [0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x200D, 0x034F]
+        return String(String.UnicodeScalarView(latin.unicodeScalars.filter {
+            !blanks.contains($0.value) && !$0.properties.isWhitespace && !$0.properties.isVariationSelector && !$0.properties.isDefaultIgnorableCodePoint
+        })).lowercased()
+    }
+
+    /// Letters (Cyrillic, Greek, and Latin ones in some fonts) drawn just like other letters.
+    private static let twins: [Character: Character] = Dictionary(uniqueKeysWithValues: zip("авекмнорстухіјѕԁһαεικνορτυχ01i|", "abekmhopctyxljsdhaelkvoptyxolll"))
+
+    private func cleaned(_ n: Int) -> String {
         var out = String.UnicodeScalarView()
         var total = 0
         var marksInARow = 0
+        var looked = 0
         for sc in unicodeScalars {
-            if total >= n * 8 { break }
+            // Skipped characters count too: a megabyte of invisible ones is not worth reading to the end.
+            looked += 1
+            if total >= n * 8 || looked > n * 16 + 64 { break }
             let v = sc.value
             let cat = sc.properties.generalCategory
             if cat == .control || cat == .lineSeparator || cat == .paragraphSeparator || cat == .surrogate || cat == .unassigned { continue }

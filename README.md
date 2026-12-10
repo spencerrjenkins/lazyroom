@@ -61,6 +61,7 @@ connections** (also Allow).
 | Effects | click a fog machine, bubble machine, spark fountain, confetti cannon or campfire to switch it on/off |
 | Drone launcher | hold it like a toy · **T** (first person: click) launches a drone · **F** (right-click) recalls yours · click a drone to swat it |
 | Mazes | step off the green start pad to start the clock, reach the golden trophy · *Start a race* invites the whole house · teleporter pads link to the pad of the same color |
+| Score screens | **X** or *Skip* closes one right away; *Race again*, *Run again* or *Play again* starts the next round (races, chases, laser tag) |
 
 Other features:
 - Multiple rooms: create one from a template or empty, rename, resize,
@@ -125,13 +126,17 @@ first person, and lurkers are the host's: everyone sees the same ones.
 
 - **Players**: everyone for themselves (2 to 20), or 2, 3 or 4 teams of equal size. The most per team is whatever
   keeps the total within 20: 10, 6 or 5. *Fill empty places with CPU players* is optional, with three skill levels.
-- **Shooting** (click, or **T**): head 20 points, body 10, arm or leg 5. Whoever is hit can't shoot for 10 seconds,
+- **Shooting** (click, or **T**): head 20 points, body 10, arm or leg 5. Whoever is hit can't shoot for 5 seconds,
   and hitting them again in that time scores nothing. Teammates can't be hit and don't block your beam. Walls do.
 - **Bases** (team games): hitting a rival base scores 50 and puts it out of action for 30 seconds.
 - **Winning**: the most points after 5 minutes, or, in a team game, the first team to hit the same rival base
   three times. Best scores go on the room's list.
 - **Maps** are generated and symmetric, so every side is as good as the others. They mix chase-arena cover (low walls
   to jump, gaps to crawl through, crates, tables, pillars) with dense blocks of maze. No base can be shot from another.
+
+- **Leaving, restarting, ending**: the buttons are under the clock (in first person, **Esc** frees the mouse first).
+  *Leave* is for anyone, and the match goes on without you. *Restart* (same players and sides, scores back to zero) and
+  *End match* are for whoever started it; if they leave, that passes to another player. Before the start it's *Call it off*.
 
 The host decides every hit, from where everyone was when the shooter fired.
 
@@ -233,21 +238,28 @@ on a home network that also has guests' phones, smart TVs and other gadgets on i
   this Mac and from addresses on the same Wi-Fi/Ethernet subnet, never through a
   VPN, a cellular link or the internet. It also caps connections per address and
   overall. After 5 wrong codes in 10 minutes, it ignores that address for
-  10 minutes.
+  10 minutes. Strangers without the code wait in a line of their own, so they can't
+  take up the players' places.
 - **Flood protection.** Each player's chat, pokes, profile changes, room creation
   and movement are rate-limited. Anyone who keeps flooding is disconnected. A
   connection has 6 seconds to finish the handshake, and messages are size-capped
-  (256 bytes before the handshake, 1 MB after).
+  (256 bytes before the handshake; after it 16 KB, or 1 MB for a new room).
+  Reconnecting doesn't reset the limits. A host that floods a joiner is hung up on.
 - **Nothing from the network is trusted.** Every name, number, list and room size
   that arrives (in either direction) is bounded and cleaned. That includes
   invisible direction-flipping characters and "Zalgo" text, which could fake
-  names. A broken or hostile host can't crash or freeze a joiner.
+  names. This is meant to keep a broken or hostile host from crashing or freezing
+  a joiner, and the tests try it.
+- **Names are unique.** Taking a name someone already has, or one that looks the
+  same in another alphabet, gets you a "(2)".
 - **macOS containment.** The app is signed with the hardened runtime and runs in
   the App Sandbox. It can use the network and its own rooms folder, but it has no
   access to your files, camera, microphone or other apps.
 - **Backups.** Before the rooms file is overwritten, the previous copy is kept as
   `rooms.previous.json` (at most once an hour). If a room gets wrecked, quit
-  LazyRoom and copy it back over `rooms.json`.
+  LazyRoom and copy it back over `rooms.json`. Visiting a house replaces your saved
+  rooms with that house's, so your rooms are also set aside each time you enter one,
+  in the `Backups` folder next to `rooms.json` (the newest 20).
 
 What it can't protect against: **anyone with the house code is trusted.** They
 can rearrange or delete rooms, and since each Mac reports its own movement, they
@@ -258,10 +270,11 @@ everyone the new one. Also keep in mind:
 - The code is kept in the app's preferences, not the Keychain.
 - Host on your home network, not on café or hotel Wi-Fi.
 
-`--securitytest` runs 56 checks. It attacks a real host the way a stranger on the
+`--securitytest` runs 69 checks. It attacks a real host the way a stranger on the
 network would (wrong codes, garbage, giant length headers, old-protocol traffic,
 low-order keys, silent connections, chat/poke/profile floods, connection
-floods, code guessing), then fuzzes every parser with tens of thousands of
+floods, reconnecting to dodge limits, crowding out players, code guessing), and
+plays a hostile host that floods a joiner. It also fuzzes every parser with tens of thousands of
 corrupted messages.
 
 ## Files

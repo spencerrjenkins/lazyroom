@@ -7,6 +7,12 @@ import simd
 @main
 enum Entry {
     static func main() {
+        // The default is 256 open files, and every connection is one.
+        var files = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &files) == 0, files.rlim_cur < 4096 {
+            files.rlim_cur = min(4096, files.rlim_max)
+            setrlimit(RLIMIT_NOFILE, &files)
+        }
         let args = CommandLine.arguments
         WorldStore.importOldPreferences()
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {

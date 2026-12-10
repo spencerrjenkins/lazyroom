@@ -50,6 +50,7 @@ final class RoomServer {
         var startTime: Double = 0
         var endTime: Double = 0
         var token: Int
+        var skipped = Set<UInt32>()     // who's done reading the results
     }
     var races: [UInt32: RaceState] = [:]
     var raceToken = 0
@@ -93,12 +94,14 @@ final class RoomServer {
         let id: UInt32
         let conn: FramedConnection
         var info: PeerInfo?
+        var wantedName = ""                 // what they call themselves (see withOwnName)
         var dirty = false
         var vel = SIMD2<Float>(0, 0)        // walking velocity, for kicking balls
         var lastPoseTime: Double = 0
         let address: String
-        let gate = Gate()
-        init(id: UInt32, conn: FramedConnection, address: String) { self.id = id; self.conn = conn; self.address = address }
+        let gate: Gate
+        var admitted = false                // proved they know the house code
+        init(id: UInt32, conn: FramedConnection, address: String, gate: Gate) { self.id = id; self.conn = conn; self.address = address; self.gate = gate }
 
         /// Velocity estimate; zero once the avatar stops sending updates (stopped walking).
         var walkVelocity: SIMD2<Float> {
@@ -106,8 +109,9 @@ final class RoomServer {
         }
     }
 
-    /// Decides which of a client's messages get through. Lives on that client's connection queue,
-    /// so a flood is turned away there and never takes a turn on the host's.
+    /// Decides which of a client's messages get through. Runs on that client's connection queue,
+    /// so a flood is turned away there and never takes a turn on the host's. (The lock is for the
+    /// moment one connection is closing while its address's next one takes the limits over.)
     final class Gate {
         // Generous for real use, tight enough that a flood can't hurt anyone.
         private var poses = TokenBucket(rate: 90, burst: 180)
@@ -120,13 +124,21 @@ final class RoomServer {
         private var settings = TokenBucket(rate: 10, burst: 30)     // room name/size/color (sliders, color pickers)
         private var profiles = TokenBucket(rate: 1, burst: 5)       // each change is broadcast to everyone
         private var shots = TokenBucket(rate: 4, burst: 8)
+        private var squeaks = TokenBucket(rate: 4, burst: 10)       // using a toy is heard by the whole room
+        private var joins = TokenBucket(rate: 0.2, burst: 6)        // coming online is announced to everyone
+        private var big = TokenBucket(rate: 0.5, burst: 6)          // messages the size of a whole room
+        var idleSince: Double = 0
         private var violations: Double = 0                          // dropped messages (decaying); too many and they're out
         private var lastViolation: Double = 0
         private let decoder = JSONDecoder()
 
         enum Verdict { case pose(Pose), message(ClientMsg), dropped, flooding }
 
+        private let lock = NSLock()
+
         func check(_ kind: FrameKind, _ data: Data) -> Verdict {
+            lock.lock()
+            defer { lock.unlock() }
             switch kind {
             case .pose:
                 guard poses.take() else { return violation() }
@@ -135,24 +147,28 @@ final class RoomServer {
                 return .pose(p.sanitized())
             case .json:
                 guard messages.take() else { return violation() }
+                // Only a new room is ever big. Anything else that size is there to be slow to read.
+                if data.count > 16_384, !data.starts(with: Array(#"{"createRoom""#.utf8)) || !big.take() { return violation(weight: 10) }
                 guard let msg = try? decoder.decode(ClientMsg.self, from: data) else { return violation(weight: 10) }
                 // Extra limits for messages that notify people or cost real work.
                 let ok: Bool
                 switch msg {
+                case .hello: if joins.take() { ok = true } else { return .flooding }
                 case .chat: ok = chats.take()
                 case .poke: ok = pokes.take()
                 case .setProfile: ok = profiles.take()
                 case .createRoom, .deleteRoom: ok = roomOps.take()
                 case .mazeSoloTime: ok = records.take()
                 case .laserFire: ok = shots.take()
-                case .updateRoom, .setHouseOptions, .recallAllDrones, .soloRun, .catAction, .poolShoot, .poolRerack, .poolJoin, .poolLeave,
-                     .laserJoin, .laserLeave, .laserGo, .parkourStart, .parkourEnd: ok = settings.take()
-                case .arcadeCreate, .arcadeRematch, .regenMaze, .raceStart, .laserStart, .laserNewMap, .regenParkour: ok = heavy.take()
+                case .useProp: ok = squeaks.take()
+                case .updateRoom, .recallAllDrones, .soloRun, .catAction, .poolShoot, .poolRerack, .poolJoin, .poolLeave,
+                     .laserJoin, .laserLeave, .laserGo, .laserEnd, .skipResults, .parkourStart, .parkourEnd: ok = settings.take()
+                case .setHouseOptions, .arcadeCreate, .arcadeRematch, .regenMaze, .raceStart, .laserStart, .laserRestart, .laserNewMap, .regenParkour: ok = heavy.take()
                 default: ok = true
                 }
                 return ok ? .message(msg) : violation()
             case .snapshot, .props, .drones, .pool, .lurkers:
-                return .dropped
+                return violation(weight: 5)      // only hosts send these
             }
         }
 
@@ -171,9 +187,13 @@ final class RoomServer {
     var pw: SymmetricKey?
     let salt = randomBytes(16)
     var perAddress: [String: Int] = [:]          // open connections per remote address
+    var gates: [String: [Gate]] = [:]            // limits of connections that closed: whoever reconnects gets theirs back
+    var refusals = 0                             // connections being told no right now
+    static let maxRefusals = 24
+    var maxWaiting = 32                   // connections that haven't proved they know the code
     var failures: [String: [Double]] = [:]       // recent failed handshakes per address
     var lockedUntil: [String: Double] = [:]
-    static let maxConnections = 24
+    var maxConnections = 24
     static let maxPerAddress = 4
     static let maxFailures = 5                   // within failureWindow → locked out
     static let failureWindow: Double = 600
@@ -187,7 +207,12 @@ final class RoomServer {
         self.houseName = name.isEmpty ? "LazyRoom" : name
         self.code = code
         let clean = rooms.prefix(kMaxRooms).map { $0.sanitized().addingMissingStove() }
-        self.rooms = clean.isEmpty ? Room.defaultHouse() : Array(clean)
+        var used = Set<UInt32>()
+        self.rooms = clean.isEmpty ? Room.defaultHouse() : clean.map { room in
+            let r = room.withFreshIDs(avoiding: used.contains)
+            used.formUnion(r.items.map(\.id)); used.formUnion(r.props.map(\.id))
+            return r
+        }
     }
 
     func start(port: UInt16 = kDefaultPort) {
@@ -257,16 +282,32 @@ final class RoomServer {
         let lane = DispatchQueue(label: "lazyroom.connection", qos: .userInteractive)
         let fc = FramedConnection(nw, queue: lane, role: .host(pw: pw, salt: salt),
                                   maxInbound: kMaxClientMessage, maxQueued: 8 << 20)
-        if let until = lockedUntil[address], until > now {
-            fc.refuse(.busy); return
+        // Saying no takes a socket for a moment. A thousand a second get no answer at all.
+        func refuse() {
+            guard refusals < Self.maxRefusals else { nw.cancel(); return }
+            refusals += 1
+            fc.refuse(.busy)
+            queue.asyncAfter(deadline: .now() + 2.1) { [weak self] in self?.refusals -= 1 }
         }
-        if clients.count >= Self.maxConnections || perAddress[address, default: 0] >= Self.maxPerAddress {
-            fc.refuse(.busy); return
+        if let until = lockedUntil[address], until > now { refuse(); return }
+        if clients.values.filter(\.admitted).count >= self.maxConnections || perAddress[address, default: 0] >= Self.maxPerAddress { refuse(); return }
+        // Places are for people who know the code. Those still at the door wait in a line of their own,
+        // and when it's full the one who has stood there longest goes, from the address with the most of them.
+        let waiting = clients.values.filter { !$0.admitted }
+        if waiting.count >= maxWaiting {
+            let crowd = Dictionary(grouping: waiting, by: \.address).mapValues(\.count)
+            if let out = waiting.max(by: { (crowd[$0.address]!, $1.id) < (crowd[$1.address]!, $0.id) }) {
+                out.conn.closeSoon("making room")
+                drop(out.id)
+            }
         }
+        if lockedUntil.count + failures.count + gates.count > 500 { forgetOldAddresses() }
         let id = nextID
         nextID &+= 1
         if nextID == 0 { nextID = 1 }
-        let c = Client(id: id, conn: fc, address: address)
+        // Leaving and coming back doesn't reset anyone's limits.
+        gates[address]?.removeAll { now - $0.idleSince > Self.failureWindow }
+        let c = Client(id: id, conn: fc, address: address, gate: gates[address]?.popLast() ?? Gate())
         clients[id] = c
         perAddress[address, default: 0] += 1
         // These run on the connection's queue and hand over to the host's, in order.
@@ -280,14 +321,39 @@ final class RoomServer {
             case .flooding: fc?.close("flooding")
             }
         }
+        fc.onReady = { [weak self, weak c] in
+            self?.queue.async {
+                guard let self, let c, self.clients[c.id] === c else { return }
+                c.admitted = true
+                if self.clients.values.filter(\.admitted).count > self.maxConnections {
+                    self.send(.error("The house is full."), to: c)
+                    c.conn.queue.asyncAfter(deadline: .now() + 0.5) { c.conn.close(nil) }
+                    self.drop(c.id)
+                    return
+                }
+                // In, so introduce yourself.
+                self.queue.asyncAfter(deadline: .now() + 6) { [weak c] in if let c, c.info == nil { c.conn.closeSoon("never said hello") } }
+            }
+        }
         fc.onClose = { [weak self] _ in self?.queue.async { self?.drop(id) } }
         fc.start()
+    }
+
+    func forgetOldAddresses() {
+        let t = now
+        lockedUntil = lockedUntil.filter { $0.value > t }
+        failures = failures.compactMapValues { let f = $0.filter { t - $0 < Self.failureWindow }; return f.isEmpty ? nil : f }
+        gates = gates.compactMapValues { let g = $0.filter { t - $0.idleSince < Self.failureWindow }; return g.isEmpty ? nil : g }
     }
 
     func drop(_ id: UInt32) {
         guard let c = clients.removeValue(forKey: id) else { return }
         perAddress[c.address, default: 1] -= 1
         if perAddress[c.address] == 0 { perAddress[c.address] = nil }
+        if c.admitted, gates[c.address, default: []].count < Self.maxPerAddress {
+            c.gate.idleSince = now
+            gates[c.address, default: []].append(c.gate)
+        }
         if c.conn.failedAuth {
             // Wrong code (or someone collecting proofs to guess codes offline): count it.
             let now = self.now
@@ -304,7 +370,16 @@ final class RoomServer {
         removeDrones(owner: id)
         lastFire[id] = nil
         forgetPlayer(id)
+        if let rid = c.info?.roomID { clearReadResults(rid) }
         if c.info != nil { broadcast(.peerLeft(id)) }
+        // Whoever was "Alex (2)" only because of them (their own old connection, often) is Alex again.
+        for o in clients.values {
+            guard let have = o.info?.profile, have.name != o.wantedName else { continue }
+            var want = have
+            want.name = o.wantedName
+            want = withOwnName(want, o)
+            if want.name != have.name { o.info!.profile = want; broadcast(.peerUpserted(o.info!)) }
+        }
     }
 
     // MARK: Messages
@@ -327,6 +402,20 @@ final class RoomServer {
         laserMoved(c, new)
     }
 
+    func itemRoom(_ id: UInt32) -> Int? { rooms.firstIndex { $0.items.contains { $0.id == id } } }
+
+    /// Two people with the same name couldn't be told apart in chat, invitations or records:
+    /// the second one gets a number.
+    func withOwnName(_ p: AvatarProfile, _ c: Client) -> AvatarProfile {
+        var p = p
+        let taken = Set(clients.values.filter { $0 !== c }.compactMap { $0.info?.profile.name.lookalikeKey } + ["computer", "lazyroom", ""])
+        if p.name.lookalikeKey.isEmpty { p.name = "Housemate" }
+        let base = String(p.name.prefix(15))
+        var n = 2
+        while taken.contains(p.name.lookalikeKey) { p.name = "\(base) (\(n))"; n += 1 }
+        return p
+    }
+
     func handle(_ c: Client, _ msg: ClientMsg) {
         if c.info == nil {
             guard case let .hello(version, profile) = msg else { return }
@@ -336,7 +425,8 @@ final class RoomServer {
                 return
             }
             let room = rooms[0]
-            let info = PeerInfo(id: c.id, profile: profile.sanitized(), roomID: room.id, pose: spawnPose(in: room))
+            c.wantedName = profile.sanitized().name
+            let info = PeerInfo(id: c.id, profile: withOwnName(profile.sanitized(), c), roomID: room.id, pose: spawnPose(in: room))
             c.info = info
             let peers = clients.values.compactMap { $0.info } + lasers.values.flatMap { $0.botInfo.values }
             send(.welcome(yourID: c.id, house: houseName, rooms: rooms, peers: peers), to: c)
@@ -352,7 +442,8 @@ final class RoomServer {
         case .hello:
             break
         case .setProfile(let p):
-            c.info!.profile = p.sanitized()
+            c.wantedName = p.sanitized().name
+            c.info!.profile = withOwnName(p.sanitized(), c)
             broadcast(.peerUpserted(c.info!))
         case .joinRoom(let rid):
             guard let ri = rooms.firstIndex(where: { $0.id == rid }) else { return }
@@ -369,7 +460,10 @@ final class RoomServer {
                 if !rooms.contains(where: { $0.id == room.id }) { send(.roomRemoved(room.id), to: c) }
                 return
             }
-            let r = room.sanitized()
+            var used = Set(rooms.flatMap { $0.items.map(\.id) + $0.props.map(\.id) })
+            used.formUnion(deletedItems)
+            var r = room.sanitized().withFreshIDs(avoiding: used.contains)
+            r.records = []                // nobody has run it yet, whatever it says
             rooms.append(r)
             broadcast(.roomUpserted(r))   // the creator too: the host's cleaned-up copy is the real one
             wakeResting(inRoom: rooms.count - 1)
@@ -433,7 +527,7 @@ final class RoomServer {
             if let j = rooms[i].items.firstIndex(where: { $0.id == it.id }) {
                 rooms[i].items[j] = it
             } else {
-                guard rooms[i].items.count < kMaxItemsPerRoom else {
+                guard rooms[i].items.count < kMaxItemsPerRoom, itemRoom(it.id) == nil else {
                     send(.itemRemoved(room: rid, item: it.id), to: c)   // they added it locally; take it back
                     return
                 }
@@ -451,8 +545,10 @@ final class RoomServer {
                 if let existing = rooms[i].items.first(where: { $0.id == itemID }) { send(.itemUpserted(room: rid, item: existing), to: c) }
                 return
             }
-            if rooms[i].items.contains(where: { $0.id == itemID }) { rememberDeleted(itemID) }
-            forgetItem(itemID)
+            if rooms[i].items.contains(where: { $0.id == itemID }) {     // in this room: ids reach no further
+                rememberDeleted(itemID)
+                forgetItem(itemID)
+            }
             rooms[i].items.removeAll { $0.id == itemID }
             broadcast(.itemRemoved(room: rid, item: itemID))   // the sender too, in case someone's edit crossed it
             wakeResting(inRoom: i)   // anything that was on it falls
@@ -625,7 +721,9 @@ final class RoomServer {
         releaseHeld(by: c)
         leftRoom(c)
         leaveRaces(c.id)
+        let before = c.info!.roomID
         c.info!.roomID = rooms[ri].id
+        clearReadResults(before)
         c.info!.pose = spawnPose(in: rooms[ri])
         c.vel = .zero
         c.lastPoseTime = 0   // the next pose must not count as a jump from here

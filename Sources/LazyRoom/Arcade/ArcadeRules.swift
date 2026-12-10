@@ -109,7 +109,7 @@ struct ArcadeState: Codable, Equatable {
         var s = self
         s.turn = turn == 1 ? 1 : 0
         s.result = (-1...2).contains(result) ? result : -1
-        s.cells = cells.map { min(max($0, -1), 4096) }
+        s.cells = cells.map { min(max($0, 0), 4096) }     // (only aux uses -1)
         s.aux = aux.map { min(max($0, -1), 4096) }
         s.note = note.limited(120)
         return s

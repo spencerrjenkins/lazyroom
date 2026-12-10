@@ -185,7 +185,7 @@ extension FeatureTest {
         stand(A, [0, 0, 1.6], yaw: .pi)
         wait(both, 0.1) { false }
         A.fireLaser()
-        expect(wait(both, 2) { (A.laserHere?.match.player(A.myID)?.score ?? 0) == 20 && B.laserMyDown() > 8 }, "a shot between the eyes: 20 points, and their blaster's out for 10 seconds (\(String(format: "%.1f", B.laserMyDown())))")
+        expect(wait(both, 2) { (A.laserHere?.match.player(A.myID)?.score ?? 0) == 20 && B.laserMyDown() > 3.5 && B.laserMyDown() <= 5 }, "a shot between the eyes: 20 points, and their blaster's out for 5 seconds (\(String(format: "%.1f", B.laserMyDown())))")
         stand(B, [0, 0, -1.6], yaw: 0)
         B.laserLastShot = -10
         B.client?.send(.laserFire(rid, origin: B.eye, dir: [0, 0, 1]))
@@ -223,6 +223,54 @@ extension FeatureTest {
         expect(scores == [70, 120, 170], "50 points a time: \(scores)")
         expect(wait(both, 2) { B.laserHere?.match.phase == .done } && B.laserHere?.match.winners == [1 - enemy], "three hits on a base wins: \(B.laserHere.map { B.laserResult($0.match) } ?? "?")")
         expect(wait(both, 2) { A.currentRoom?.records.first?.seconds == 170 }, "the best score is on the list")
+
+        // Score screens: skip, play again, end, restart, leave.
+        expect(A.showingResults && B.showingResults, "both see the results")
+        A.skipResults()
+        wait(both, 0.6) { false }
+        expect(A.shownLaser(rid) == nil && B.shownLaser(rid) != nil && A.laserMatches[rid] != nil, "skipping them is only for you")
+        B.skipResults()
+        expect(wait(both, 2) { A.laserMatches[rid] == nil && B.laserMatches[rid] == nil }, "once everyone has, they're gone")
+        func begin() -> Bool {
+            A.startLaser(duel)
+            guard wait(both, 3, until: { B.laserMatches[rid]?.match.phase == .lobby }) else { return false }
+            B.joinLaser(rid)
+            guard wait(both, 3, until: { A.laserHere?.match.players.count == 2 }) else { return false }
+            A.laserGo()
+            return wait(both, 8) { A.laserHere?.match.phase == .running && B.laserHere?.match.phase == .running }
+        }
+        wait(both, 2.5) { false }
+        expect(begin(), "and the next match can start")
+        B.endLaser(); B.restartLaser()
+        wait(both, 0.6) { false }
+        expect(A.laserHere?.match.phase == .running, "only the organizer can end or restart it for everyone")
+        server.queue.sync { server.lasers[rid]?.match.players[0].score = 45; server.lasers[rid]?.match.teamScores[0] = 45 }
+        A.restartLaser()
+        expect(wait(both, 3) { A.laserHere?.match.phase == .countdown && B.laserHere?.match.phase == .countdown }, "restart: back to 3-2-1")
+        expect(A.laserHere?.match.players.count == 2 && A.laserHere?.match.teamScores == [0, 0] && A.laserHere?.match.players.allSatisfy { $0.score == 0 } == true, "same people, scores at zero")
+        wait(both, 6) { A.laserHere?.match.phase == .running }
+        // Leaving doesn't mend a blaster.
+        server.queue.sync { server.lasers[rid]?.downUntil[B.myID] = server.now + 5 }
+        duel.fill = false
+        A.endLaser()
+        expect(wait(both, 3) { B.laserHere?.match.phase == .done && B.laserHere?.match.verdict.contains("ended the match early") == true }, "the organizer can end it: \(B.laserHere.map { B.laserResult($0.match) } ?? "?")")
+        B.restartLaser()
+        expect(wait(both, 3) { A.laserHere?.match.phase == .countdown && A.laserHere?.match.organizer == B.myID }, "anyone who played can ask for another round from the results")
+        A.leaveLaser()
+        expect(wait(both, 3) { A.laserHere == nil && B.laserHere == nil }, "leaving a two-player countdown calls it off")
+        wait(both, 2.5) { false }
+        duel.fill = true; duel.perTeam = 2
+        expect(begin(), "another, with CPU players")
+        server.queue.sync { server.lasers[rid]?.downUntil[B.myID] = server.now + 5 }
+        B.leaveLaser()
+        expect(wait(both, 3) { !B.laserPlaying && A.laserHere?.match.players.count == 4 && B.laserHere?.match.phase == .running }, "you can leave mid-match and watch; a CPU player takes over")
+        B.joinLaser(rid)
+        expect(wait(both, 3) { B.laserPlaying } && B.laserMyDown() > 1, "and come back, but that doesn't mend a blaster")
+        A.leaveLaser()
+        expect(wait(both, 3) { B.laserHere?.match.organizer == B.myID }, "if the organizer leaves, it's the next person's match")
+        B.leaveLaser()
+        expect(wait(both, 3) { A.laserHere == nil && B.laserHere == nil && A.avatars.count == 2 }, "when the last person leaves it's over, CPU players and all")
+        wait(both, 2) { false }
 
         // Twenty players: four teams of five, nearly all of them CPUs.
         var big = LaserConfig(); big.teams = 4; big.perTeam = 5; big.skill = 2
@@ -525,5 +573,124 @@ enum LiveTest {
         RunLoop.main.add(timer, forMode: .common)
         app.run()
         exit(0)
+    }
+}
+
+// MARK: - A housemate (or a host) who makes things up
+
+extension FeatureTest {
+    /// Each of these once crashed, froze or fooled somebody.
+    static func madeUp() {
+        // A laser map walled in so that hardly a cell is reachable.
+        var pocket = LaserMapGenerator.makeRoom(name: "pocket", info: LaserInfo(seed: 1, size: 24, teams: 0))
+        pocket.items = [(-2.35, 0, 0), (-2.35, 0, 1), (1.15, 0, 0), (1.15, 0, 1), (-0.6, -1.2, 0), (-0.6, 1.2, 0)].map { (x: Float, z: Float, rot: Int) in
+            RoomItem(id: randomID(), kind: .poolTable, x: x, z: z, rot: rot, color: RGB(hex: 0))
+        }
+        for teams in [0, 2, 3, 4] {
+            var c = LaserConfig(); c.teams = teams
+            let s = LaserMapGenerator.spawns(pocket.sanitized(), config: c, grid: NavGrid(room: pocket, clearance: 0.3, cell: 0.3))
+            expect(s.count == max(teams, 1) && s.allSatisfy { !$0.isEmpty }, "a walled-in laser map still has somewhere to start (\(teams) teams)")
+        }
+        // Records, positions and game states nobody could have.
+        var p = Room.parkourRoom(name: "p", info: ParkourInfo(seed: 1, level: 1, ramp: false))
+        p.records = [MazeRecord(name: "x", seconds: 1e300, race: false)]
+        expect(p.formatRecord(1e300) == "100000 m" && p.formatRecord(.nan) == "0 m" && p.sanitized().records[0].seconds <= kMaxRecordValue, "an impossible record is only a big number")
+        var far = Room.livingRoom()
+        if case let .itemUpserted(_, it)? = ServerMsg.itemUpserted(room: far.id, item: RoomItem(id: 5, kind: .fridge, x: 1e30, z: -1e30, rot: 0, color: RGB(hex: 0))).sanitized() {
+            far.items.append(it)
+            _ = NavGrid(room: far)
+            expect(abs(it.x) <= 60 && abs(it.z) <= 60, "furniture can't be a light-year away")
+        }
+        for k in ArcadeKind.allCases {
+            var s = ArcadeRules.new(k, seed: 1)
+            for i in s.cells.indices { s.cells[i] = -1 }
+            expect(s.sanitized()?.cells.allSatisfy { $0 >= 0 } ?? true, "\(k.label): no negative pieces")
+        }
+        var both = LaserMapGenerator.makeRoom(name: "b", info: LaserInfo(seed: 1, size: 24, teams: 2))
+        both.maze = MazeGenerator.makeRoom(name: "m", size: .small).maze
+        both.arena = ArenaInfo(seed: 1, size: 18)
+        let one = both.sanitized()
+        expect(one.laser != nil && one.maze == nil && one.arena == nil, "a room is one kind of challenge")
+        // Names that only look different.
+        for (a, b) in [("Alex", "alex "), ("Alex", "ALEX\u{3164}"), ("Alex", "Álex"), ("Alex", "Аlех"), ("Alex", "A\u{2800}lex"), ("Alex", "AIex"), ("Alex", "A1ex")] {
+            expect(a.lookalikeKey == b.lookalikeKey, "\"\(b)\" looks like \"\(a)\"")
+        }
+        expect("Alex".lookalikeKey != "Alexa".lookalikeKey && "😀".lookalikeKey != "🧔".lookalikeKey && !"李".lookalikeKey.isEmpty, "and different names stay different")
+    }
+
+    /// The same, against a real host with a real housemate.
+    static func madeUpNetwork(_ A: GameState, _ B: GameState) {
+        let both = [A, B]
+        guard let sv = A.server else { return }
+        let mine = B.profile.name
+        var fake = B.profile; fake.name = A.profile.name
+        B.saveProfile(fake)
+        expect(wait(both, 2) { A.peers[B.myID]?.profile.name == "\(A.profile.name) (2)" }, "taking someone's name gets you a number: \(A.peers[B.myID]?.profile.name ?? "?")")
+        fake.name = mine
+        B.saveProfile(fake)
+        expect(wait(both, 2) { A.peers[B.myID]?.profile.name == mine }, "and your own name is yours")
+
+        // Ids from another room.
+        guard let den = A.rooms.first(where: { $0.items.contains { $0.kind == .poolTable } }), let table = den.items.first(where: { $0.kind == .poolTable }),
+              let other = A.rooms.first(where: { $0.id != den.id && !$0.isChallenge }) else { expect(false, "there's a pool table"); return }
+        A.switchRoom(den.id); B.switchRoom(other.id)
+        wait(both, 2) { A.currentRoomID == den.id && B.currentRoomID == other.id }
+        A.client?.send(.poolJoin(item: table.id))
+        expect(wait(both, 2) { B.poolInfos[table.id]?.players.contains(A.myID) == true }, "someone's playing pool")
+        B.client?.send(.removeItem(room: other.id, item: table.id))
+        wait(both, 0.5) { false }
+        var copy = table; copy.x = 0; copy.z = 0
+        B.client?.send(.upsertItem(room: other.id, item: copy))
+        B.client?.send(.poolJoin(item: table.id))
+        wait(both, 0.6) { false }
+        expect(sv.queue.sync { sv.poolRooms[table.id] == den.id && sv.poolGames[table.id] != nil && sv.itemRoom(table.id) != nil && !sv.deletedItems.contains(table.id) }, "nobody can end or steal it from another room")
+        expect(B.rooms.first { $0.id == other.id }?.items.contains { $0.id == table.id } == false, "or bring a copy of the table")
+        var clone = den; clone.id = randomID(); clone.name = "Clone"; clone.records = [MazeRecord(name: "me", seconds: 1, race: false)]
+        B.client?.send(.createRoom(clone))
+        expect(wait(both, 3) { A.rooms.contains { $0.id == clone.id } }, "a copied room arrives")
+        let got = A.rooms.first { $0.id == clone.id }!
+        expect(Set(got.items.map(\.id)).isDisjoint(with: den.items.map(\.id)) && got.records.isEmpty, "with its own furniture and no records")
+        B.client?.send(.soloRun(room: other.id, running: true))
+        wait(both, 0.5) { false }
+        expect(sv.queue.sync { sv.soloRunners[other.id]?.isEmpty != false }, "a room without a course can't be locked by \"running\" it")
+
+        // The walled-in laser map, for real: the host has to survive it.
+        var pocket = LaserMapGenerator.makeRoom(name: "pocket", info: LaserInfo(seed: 1, size: 24, teams: 0))
+        pocket.items = [(-2.35, 0, 0), (-2.35, 0, 1), (1.15, 0, 0), (1.15, 0, 1), (-0.6, -1.2, 0), (-0.6, 1.2, 0)].map { (x: Float, z: Float, rot: Int) in
+            RoomItem(id: randomID(), kind: .poolTable, x: x, z: z, rot: rot, color: RGB(hex: 0))
+        }
+        B.client?.send(.createRoom(pocket))
+        B.client?.send(.joinRoom(pocket.id))
+        wait(both, 2) { B.currentRoomID == pocket.id }
+        var c = LaserConfig(); c.teams = 0; c.solo = 8
+        B.client?.send(.laserStart(pocket.id, c)); B.client?.send(.laserGo(pocket.id))
+        expect(wait(both, 6) { B.laserMatches[pocket.id]?.match.phase == .running }, "and the host plays on in a walled-in arena")
+        B.leaveLaser()
+        B.switchRoom(den.id)
+        wait(both, 2) { B.currentRoomID == den.id }
+        for r in [pocket.id, clone.id] { B.client?.send(.deleteRoom(r)) }
+        wait(both, 3) { !A.rooms.contains { $0.id == pocket.id || $0.id == clone.id } }
+        A.client?.send(.poolLeave(item: table.id))
+        A.switchRoom(other.id); B.switchRoom(other.id)
+        wait(both, 2) { A.currentRoomID == other.id && B.currentRoomID == other.id }
+    }
+
+    /// Joining a house must not cost you your own rooms.
+    static func backups() {
+        guard let path = ProcessInfo.processInfo.environment["LAZYROOM_WORLD"], !path.isEmpty else { return }
+        WorldStore.save([Room.blank(name: "Mine")]); WorldStore.flush()
+        for n in 0..<3 {
+            WorldStore.houseEntered()
+            WorldStore.save([Room.blank(name: "Theirs \(n)")]); WorldStore.save([Room.blank(name: "Theirs, later")]); WorldStore.flush()
+            Thread.sleep(forTimeInterval: 1.1)
+        }
+        let files = ((try? FileManager.default.contentsOfDirectory(at: WorldStore.backupFolder, includingPropertiesForKeys: nil)) ?? []).sorted { $0.path < $1.path }
+        let names = files.compactMap { (try? Data(contentsOf: $0)).flatMap { try? JSONDecoder().decode([Room].self, from: $0) }?.first?.name }
+        for n in 0..<40 { try? Data("[\(n)]".utf8).write(to: WorldStore.backupFolder.appendingPathComponent("rooms 2001-01-01 00.00.\(String(format: "%02d", n)).json")) }
+        WorldStore.houseEntered(); WorldStore.save([Room.blank(name: "Again")]); WorldStore.flush()
+        let kept = ((try? FileManager.default.contentsOfDirectory(atPath: WorldStore.backupFolder.path)) ?? []).count
+        expect(kept == WorldStore.backupsKept, "and only the newest \(WorldStore.backupsKept) copies are kept (\(kept))")
+        for u in [URL(fileURLWithPath: path), WorldStore.backupURL, WorldStore.backupFolder] { try? FileManager.default.removeItem(at: u) }     // the next test starts from nothing
+        expect(names.contains("Mine"), "your rooms are set aside before a visit replaces them: \(names)")
     }
 }

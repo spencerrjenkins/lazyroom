@@ -494,11 +494,15 @@ extension GameState {
             addSystem(text)
         case .houseOptions(let o):
             houseOptions = o
+        // (Nothing is kept about rooms that don't exist, nor more of anything than a house can hold:
+        // a host that makes things up shouldn't be able to fill this Mac's memory.)
         case let .soloRunners(rid, ids):
+            guard rooms.contains(where: { $0.id == rid }) else { return }
             soloRunners[rid] = ids.isEmpty ? nil : Set(ids)
             enforceEditLock()
 
         case .arcadeTable(let t):
+            guard arcadeTables[t.id] != nil || arcadeTables.count < kMaxArcadeTables * 2 else { return }
             arcadeTables[t.id] = t
             if !t.open, pendingInvite?.table == t.id { pendingInvite = nil }   // someone else took the seat
             if t.seats.contains(myID), panel == .computer, openTable == nil { openTable = t.id }
@@ -508,16 +512,16 @@ extension GameState {
             if openTable == id { openTable = nil }
             if pendingInvite?.table == id { pendingInvite = nil }
         case let .arcadeState(table, state, seat):
+            guard arcadeViews[table] != nil || arcadeViews.count < kMaxArcadeTables * 2 else { return }
             arcadeViews[table] = ArcadeSeatView(state: state, seat: seat)
         case let .arcadeInvite(table, from):
             guard let t = arcadeTables[table] else { return }
             let name = peers[from]?.profile.name ?? "Someone"
             pendingInvite = ArcadeInvite(table: table, from: from, fromName: name, kind: t.kind)
-            addSystem("🖥 \(name) wants to play \(t.kind.label)!")
-            Sfx.play("Glass")
-            NSApp?.requestUserAttention(.informationalRequest)
+            alert("🖥 \(name) wants to play \(t.kind.label)!")
 
         case let .poolState(rid, info):
+            guard poolInfos[info.item] != nil || poolInfos.count < 256 else { return }
             poolInfos[info.item] = info
             if rid == currentRoomID {
                 syncPoolBalls(info)
@@ -536,6 +540,7 @@ extension GameState {
             basket = b
         case let .stove(rid, item, state):
             if let state {
+                guard stoveStates[item] != nil || stoveStates.count < 1000 else { return }
                 stoveStates[item] = StoveClientState(state: state, received: CACurrentMediaTime())
             } else {
                 stoveStates[item] = nil
@@ -582,6 +587,7 @@ extension GameState {
             }
             wake()
         case let .arenaPickups(rid, consumed, by):
+            guard rooms.contains(where: { $0.id == rid }) else { return }
             let set = Set(consumed)
             let before = consumedPickups[rid] ?? []
             consumedPickups[rid] = set.isEmpty ? nil : set
@@ -1059,7 +1065,7 @@ extension GameState {
             if let l = lurkers[e.id] {
                 l.target = e.pos
                 l.lastSeen = now
-            } else {
+            } else if lurkers.count < kLurkerMax * 2 {
                 lurkers[e.id] = LurkerState(id: e.id, face: Int(e.owner) % kLurkerFaces, pos: e.pos, now: now)
             }
         }

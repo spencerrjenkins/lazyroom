@@ -90,7 +90,12 @@ enum SceneBuilder {
 
     /// Particle emitters for the room's effect furniture (rebuilt with the static geometry).
     static func roomEffects(_ room: Room, hidden: Set<UInt32> = [], into e: inout EmitterBuckets) {
-        for item in room.items where !hidden.contains(item.id) { PropRender.appendEffects(item, into: &e) }
+        // A room full of nothing but fog machines would bring a small GPU to its knees.
+        var left = 120
+        for item in room.items where left > 0 && !hidden.contains(item.id) && item.kind.spec.isEffect {
+            PropRender.appendEffects(item, into: &e)
+            if item.isOn { left -= 1 }
+        }
     }
 
     /// Lamps, campfires and pads: what lights up the things around it. (Fires flicker; those are added per frame.)

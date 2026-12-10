@@ -16,6 +16,21 @@ final class RoomClient {
 
     private var conn: FramedConnection?
     private let decoder = JSONDecoder()
+    /// Messages decoded but not yet dealt with on the main thread.
+    private let undelivered = Locked(0)
+    static let maxUndelivered = 500
+    var waitingMessages: Int { undelivered.with { $0 } }
+    // Far above anything a real host sends; a stream beyond this is meant to keep this Mac busy.
+    private var events = TokenBucket(rate: 800, burst: 15_000)
+    private var movement = TokenBucket(rate: 500, burst: 5_000)
+
+    private func deliver(_ f: @escaping () -> Void) {
+        undelivered.with { $0 += 1 }
+        DispatchQueue.main.async { [self] in
+            f()
+            undelivered.with { $0 -= 1 }
+        }
+    }
 
     /// - code: the normalized house code. Nothing is sent until the host has proven it knows it too.
     func connect(to endpoint: NWEndpoint, profile: AvatarProfile, code: String) {
@@ -27,26 +42,31 @@ final class RoomClient {
         fc.onReady = { [weak fc] in
             if let f = Wire.json(ClientMsg.hello(version: kProtocolVersion, profile: profile)) { fc?.sendNow(f) }
         }
-        fc.onFrame = { [weak self] kind, data in
+        fc.backlogged = { [weak self] in (self?.undelivered.with { $0 } ?? 0) > Self.maxUndelivered }
+        fc.onFrame = { [weak self, weak fc] kind, data in
             guard let self else { return }
+            guard kind == .json ? self.events.take() : self.movement.take() else {
+                fc?.close("The host was sending far more than any game needs, so the connection was dropped.")
+                return
+            }
             switch kind {
             case .json:
                 guard let raw = try? self.decoder.decode(ServerMsg.self, from: data), let msg = raw.sanitized() else { return }
-                DispatchQueue.main.async { self.onMessage?(msg) }
+                self.deliver { self.onMessage?(msg) }
             case .snapshot:
                 let entries = Wire.readSnapshot(data)
-                DispatchQueue.main.async { self.onSnapshot?(entries) }
+                self.deliver { self.onSnapshot?(entries) }
             case .props:
                 let entries = Wire.readProps(data)
-                DispatchQueue.main.async { self.onProps?(entries) }
+                self.deliver { self.onProps?(entries) }
             case .drones:
                 let entries = Wire.readDrones(data)
-                DispatchQueue.main.async { self.onDrones?(entries) }
+                self.deliver { self.onDrones?(entries) }
             case .lurkers:
                 let entries = Wire.readDrones(data)
-                DispatchQueue.main.async { self.onLurkers?(entries) }
+                self.deliver { self.onLurkers?(entries) }
             case .pool:
-                if let p = Wire.readPool(data) { DispatchQueue.main.async { self.onPool?(p) } }
+                if let p = Wire.readPool(data) { self.deliver { self.onPool?(p) } }
             case .pose:
                 break
             }
@@ -100,13 +120,14 @@ final class HouseBrowser: ObservableObject {
         let b = NWBrowser(for: .bonjour(type: kServiceType, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             let found = results.compactMap { r -> FoundHouse? in
-                if case let .service(name, _, _, _) = r.endpoint { return FoundHouse(name: name, endpoint: r.endpoint) }
+                // Anyone on the network can advertise any name: cleaned up like all other text.
+                if case let .service(raw, _, _, _) = r.endpoint { let name = raw.limited(40); return name.isEmpty ? nil : FoundHouse(name: name, endpoint: r.endpoint) }
                 return nil
             }
             // The same house can be seen on Wi-Fi and Ethernet at once: list it once.
             var seen = Set<String>()
             let unique = found.filter { seen.insert($0.name).inserted }.sorted { $0.name < $1.name }
-            DispatchQueue.main.async { self?.houses = unique }
+            DispatchQueue.main.async { self?.houses = Array(unique.prefix(40)) }
         }
         browser = b
         b.start(queue: .main)
@@ -120,14 +141,17 @@ final class HouseBrowser: ObservableObject {
 
 enum NetUtil {
     /// Is this remote address on a network this Mac is directly attached to (its own
-    /// Wi-Fi/Ethernet subnets, link-local, or this Mac itself)? Also returns a key that
+    /// Wi-Fi/Ethernet subnets, or this Mac itself)? Also returns a key that
     /// identifies the address, for per-address limits.
     static func classify(_ endpoint: NWEndpoint) -> (local: Bool, key: String) {
         guard case let .hostPort(host, _) = endpoint else { return (false, "?") }
         var bytes: [UInt8]
         switch host {
         case .ipv4(let a): bytes = Array(a.rawValue)
-        case .ipv6(let a): bytes = Array(a.rawValue)
+        case .ipv6(let a):
+            bytes = Array(a.rawValue)
+            // Every link has link-local addresses, VPN tunnels too: only Ethernet, Wi-Fi and this Mac count.
+            if let via = a.interface?.name, !["en", "bridge", "lo"].contains(where: via.hasPrefix) { return (false, "tunnel") }
         default: return (false, "\(host)")
         }
         // IPv4-mapped IPv6 (::ffff:a.b.c.d) → plain IPv4.
@@ -141,7 +165,6 @@ enum NetUtil {
     static func isLocal(_ b: [UInt8]) -> Bool {
         if b.count == 4 {
             if b[0] == 127 { return true }                                  // loopback
-            if b[0] == 169 && b[1] == 254 { return true }                   // link-local
         } else if b.count == 16 {
             if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 { return true }  // ::1
             if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }        // fe80::/10
@@ -270,6 +293,33 @@ enum WorldStore {
     /// The copy kept before the last overwrite, in case a host wiped or vandalized the rooms.
     static var backupURL: URL { url.deletingLastPathComponent().appendingPathComponent("rooms.previous.json") }
 
+    /// Copies of the rooms from before each visit or evening of hosting. Joining a house replaces your
+    /// saved rooms with theirs, so there has to be a way back to your own.
+    static var backupFolder: URL { url.deletingLastPathComponent().appendingPathComponent("Backups", isDirectory: true) }
+    static let backupsKept = 20
+    private static var backupDue = true        // only touched on saveQueue
+
+    /// A house was just entered: the next save sets the current file aside first.
+    static func houseEntered() { saveQueue.async { backupDue = true } }
+
+    private static func backUp() {
+        guard backupDue else { return }
+        backupDue = false
+        let fm = FileManager.default
+        guard let current = try? Data(contentsOf: url) else { return }
+        try? fm.createDirectory(at: backupFolder, withIntermediateDirectories: true)
+        func all() -> [URL] {
+            ((try? fm.contentsOfDirectory(at: backupFolder, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.lastPathComponent.hasPrefix("rooms ") && $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        if let newest = all().last, (try? Data(contentsOf: newest)) == current { return }      // nothing changed since
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        try? current.write(to: backupFolder.appendingPathComponent("rooms \(f.string(from: Date())).json"), options: .atomic)
+        for old in all().dropLast(backupsKept) { try? fm.removeItem(at: old) }
+    }
+
     /// One save at a time, in order: two overlapping saves could otherwise finish out of order
     /// and leave the older rooms on disk.
     private static let saveQueue = DispatchQueue(label: "lazyroom.save", qos: .utility)
@@ -284,14 +334,15 @@ enum WorldStore {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let d = try? enc.encode(rooms) else { return }
+            backUp()
             // Keep the previous version once per hour at most, so a burst of saves can't rotate it away.
             // (A copy keeps the original's date, so the copy is stamped with the time it was made.)
             let b = backupURL
             let fm = FileManager.default
             let backupAge = ((try? fm.attributesOfItem(atPath: b.path)[.modificationDate]) as? Date).map { -$0.timeIntervalSinceNow } ?? .infinity
             if backupAge > 3600, fm.fileExists(atPath: u.path) {
-                try? fm.removeItem(at: b)
-                try? fm.copyItem(at: u, to: b)
+                // (Written beside it first: a copy that fails must not cost us the one we have.)
+                if let old = try? Data(contentsOf: u) { try? old.write(to: b, options: .atomic) }
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: b.path)
             }
             try? d.write(to: u, options: .atomic)

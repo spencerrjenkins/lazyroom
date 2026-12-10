@@ -345,6 +345,7 @@ final class GameView: MTKView {
             if k == Key.f { game.useHeld(); return }
             game.keyPressed(k)            // so the poll can notice its release too
             game.beginThrowCharge()
+        case Key.x where game.showingResults: game.skipResults()
         case Key.r where game.editMode: game.rotateSelected()
         case Key.r where game.parkour != nil: game.restartParkour()
         case Key.del where game.editMode, Key.fwdDel where game.editMode: game.deleteSelected()
