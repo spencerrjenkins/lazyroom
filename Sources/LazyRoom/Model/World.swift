@@ -3,7 +3,7 @@ import simd
 
 let kWallHeight: Float = 2.8
 let kRoomSizeRange: ClosedRange<Float> = 4...30
-let kMaxItemsPerRoom = 700   // a large maze uses ~450
+let kMaxItemsPerRoom = 1000   // a large maze uses ~450, a large laser tag map ~600
 let kMaxRooms = 20
 
 struct RoomItem: Codable, Equatable, Identifiable {
@@ -58,6 +58,8 @@ struct Room: Codable, Equatable, Identifiable {
     var maze: MazeInfo? = nil          // set for generated maze rooms
     var records: [MazeRecord] = []     // best times from start pad to trophy (arenas: longest survivals)
     var arena: ArenaInfo? = nil        // set for generated chase arenas
+    var parkour: ParkourInfo? = nil    // set for endless parkour courses (which have no furniture at all)
+    var laser: LaserInfo? = nil        // set for generated laser tag maps
 
     init(id: UInt32, name: String, width: Float, depth: Float, wallColor: RGB, floorColor: RGB, items: [RoomItem], props: [Prop] = []) {
         self.id = id; self.name = name; self.width = width; self.depth = depth
@@ -78,10 +80,16 @@ struct Room: Codable, Equatable, Identifiable {
         maze = try c.decodeIfPresent(MazeInfo.self, forKey: .maze)
         records = try c.decodeIfPresent([MazeRecord].self, forKey: .records) ?? []
         arena = try c.decodeIfPresent(ArenaInfo.self, forKey: .arena)
+        parkour = try c.decodeIfPresent(ParkourInfo.self, forKey: .parkour)
+        laser = try c.decodeIfPresent(LaserInfo.self, forKey: .laser)
     }
 
     /// Generated challenge maps: their layout is the game, so it can't be edited.
-    var isChallenge: Bool { maze != nil || arena != nil }
+    var isChallenge: Bool { maze != nil || arena != nil || parkour != nil || laser != nil }
+    /// Seeing over the walls would give the game away.
+    var firstPersonOnly: Bool { maze != nil || arena != nil || laser != nil }
+    /// Records here are big-is-best numbers (seconds survived, meters, points).
+    var biggestRecordWins: Bool { arena != nil || parkour != nil || laser != nil }
 
     var settings: RoomSettings {
         RoomSettings(id: id, name: name, width: width, depth: depth, wallColor: wallColor, floorColor: floorColor)
@@ -137,6 +145,13 @@ struct Room: Codable, Equatable, Identifiable {
             let s = Float(a.size)
             if kRoomSizeRange.contains(s) { r.width = s; r.depth = s } else { r.arena = nil }
         }
+        if let l = laser { r.laser = l.sanitized(); r.width = Float(r.laser!.size); r.depth = r.width }
+        if let p = parkour {
+            r.parkour = p.sanitized()
+            r.maze = nil; r.arena = nil; r.laser = nil
+            r.items = []; r.props = []
+            r.width = 8; r.depth = 8
+        }
         r.apply(r.settings)
         return r
     }
@@ -147,6 +162,7 @@ struct Room: Codable, Equatable, Identifiable {
         if let s = mazeStart {
             return SIMD2(s.x, s.z) + SIMD2(Float.random(in: -0.25...0.25), Float.random(in: -0.25...0.25))
         }
+        if parkour != nil { return SIMD2(Float.random(in: -1...1), Float.random(in: 0.2...1.2)) }
         for _ in 0..<40 {
             let p = SIMD2<Float>(Float.random(in: -width * 0.3...width * 0.3), Float.random(in: -depth * 0.3...depth * 0.3))
             if !items.contains(where: { $0.kind.spec.solid && $0.contains(p, margin: 0.35) }) { return p }

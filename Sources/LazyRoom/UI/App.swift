@@ -26,6 +26,8 @@ enum Entry {
         if args.contains("--featuretest") {
             MainActor.assumeIsolated { FeatureTest.run() }
         }
+        if args.contains("--livetest") { MainActor.assumeIsolated { LiveTest.run() } }
+        if args.contains("--bench") { FeatureTest.bench() }
         if args.contains("--selftest") {
             Diagnostics.selfTest()   // never returns
         }
@@ -59,7 +61,8 @@ struct LazyRoomApp: App {
     @StateObject private var game = GameState()
 
     var body: some Scene {
-        WindowGroup("LazyRoom") {
+        // One window: a second one (⌘N) would be a second camera fighting over the same game.
+        Window("LazyRoom", id: "main") {
             ContentView()
                 .environmentObject(game)
                 .frame(minWidth: 980, minHeight: 640)
@@ -122,8 +125,15 @@ enum Diagnostics {
         }
         let game = GameState()
         let args = CommandLine.arguments
+        RenderSettings.persist = false
+        func number(_ flag: String) -> Float? { args.firstIndex(of: flag).flatMap { args.indices.contains($0 + 1) ? Float(args[$0 + 1]) : nil } }
+        game.settings = RenderSettings()
+        if let v = number("--fx") { game.settings.effects = Int(v) }
+        if let v = number("--dof") { game.settings.dofAmount = v }
+        if let v = number("--focus") { game.settings.dofAuto = false; game.settings.dofDistance = v }
+        let scale = number("--scale") ?? 1
         let savedFP = UserDefaults.standard.bool(forKey: "lazyroom.firstPerson")
-        if let scene = ["--den", "--pool", "--kitchen", "--arena", "--cats"].first(where: args.contains) {
+        if let scene = ["--den", "--pool", "--kitchen", "--arena", "--cats", "--parkour", "--laser"].first(where: args.contains) {
             FeatureDemo.load(game, scene: scene)
         } else if args.contains("--maze") {
             let size: MazeSize = args.contains("--large") ? .large : args.contains("--small") ? .small : .medium
@@ -140,18 +150,21 @@ enum Diagnostics {
         r.game = game
         game.aspect = 1280.0 / 800.0
         _ = game.update(dt: 0, now: 0)
+        for _ in 0..<60 { _ = game.updateFocus(dt: 0.1) }
         let t0 = CACurrentMediaTime()
-        guard let img = r.renderImage(width: 1280, height: 800) else { print("render failed"); return false }
+        guard let img = r.renderImage(width: 1280, height: 800, scale: scale) else { print("render failed"); return false }
         let t1 = CACurrentMediaTime()
         // Time steady-state frames (static geometry already uploaded).
         var times: [Double] = []
         for _ in 0..<60 {
             let a = CACurrentMediaTime()
-            _ = r.renderImage(width: 1280, height: 800)
+            _ = r.renderImage(width: 1280, height: 800, scale: scale)
             times.append(CACurrentMediaTime() - a)
         }
         times.sort()
         print(String(format: "first frame %.1f ms, median frame (incl. readback) %.2f ms", (t1 - t0) * 1000, times[30] * 1000))
+        let st = r.stats.with { $0 }
+        print(String(format: "scene %.2f ms, encoding %.2f ms, GPU %.2f ms", st.build * 1000, st.encode * 1000, st.gpu * 1000))
         let url = URL(fileURLWithPath: path) as CFURL
         guard let dest = CGImageDestinationCreateWithURL(url, UTType.png.identifier as CFString, 1, nil) else { return false }
         CGImageDestinationAddImage(dest, img, nil)
@@ -413,7 +426,7 @@ enum Diagnostics {
             g.emote(.jump)
             g.emote(.dance)
             expect(me.emote == .jump && me.emoteStart == start && me.emoteSeq == seq, "no new emote while one is playing")
-            let payload = Wire.poseFrame(me.pose).payload
+            let payload = Wire.poseFrame(me.pose).payload!
             var o = payload.startIndex
             let wire = Wire.readPose(payload, at: &o)?.sanitized()
             expect(wire?.emoteSeq == seq && wire?.emote == .jump, "emote sequence bit survives the network")

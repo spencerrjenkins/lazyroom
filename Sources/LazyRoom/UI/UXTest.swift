@@ -230,8 +230,8 @@ enum UXTest {
         let settled = !players.contains { if case .connecting = $0.game.phase { return true } else { return false } }
         let liveIDs = Set(live.map { $0.game.myID })
         for a in live {
-            if settled && Set(a.game.peers.keys) != liveIDs {
-                let names = a.game.peers.values.map(\.profile.name).sorted()
+            if settled && Set(a.game.peers.values.filter { !$0.isBot }.map(\.id)) != liveIDs {
+                let names = a.game.peers.values.filter { !$0.isBot }.map(\.profile.name).sorted()
                 problem(a, "sees \(names.count) people online, \(live.count) are: \(names)")
             }
             for b in live where a !== b {
@@ -300,7 +300,7 @@ enum UXTest {
         case 62..<66:
             raceAction(p)
         case 66..<70 where chance(0.8):
-            featureAction(p)
+            if chance(0.5) { challengeAction(p) } else { featureAction(p) }
         case 66..<69:
             let t = pick(weirdText); g.sendChat(t); p.did("chat \(t.prefix(20).debugDescription)")
         case 69..<71:
@@ -472,6 +472,44 @@ enum UXTest {
         case 28: g.recallAllDrones(); p.did("recall drones")
         default:
             if g.currentRoom?.arena != nil, chance(0.3) { g.newArena(pick(ArenaSize.allCases)); p.did("new arena") }
+        }
+    }
+
+    /// Laser tag, parkour and the graphics settings, in no sensible order.
+    static func challengeAction(_ p: Player) {
+        let g = p.game
+        func wild() -> SIMD3<Float> { SIMD3(pick([Float.nan, 1e30, 0, 1, -1]), pick([0, 1.2, .infinity, -4]), pick([0, 1, -1, 1e-20])) }
+        if g.currentRoom?.laser == nil, g.currentRoom?.parkour == nil || chance(0.3) {
+            let want = chance(0.6)
+            if let r = g.rooms.first(where: { want ? $0.laser != nil : $0.parkour != nil }) { g.switchRoom(r.id); p.did("to \(r.name)") }
+            else if g.rooms.count < kMaxRooms - 2 {
+                g.createRoom(name: want ? "Lasers" : "Sky", template: want ? .laser : .parkour, parkour: ParkourInfo(seed: 0, level: pick([-5, 1, 5, 10, 999]), ramp: chance(0.5)))
+                p.did("create \(want ? "laser" : "parkour") room")
+            }
+            return
+        }
+        let rid = g.currentRoomID
+        switch Int.random(in: 0..<16, using: &rng) {
+        case 0, 1:
+            var c = LaserConfig()
+            c.teams = pick([0, 1, 2, 3, 4, 9, -1]); c.perTeam = pick([1, 2, 5, 10, 999, -3]); c.solo = pick([0, 2, 8, 20, 10_000]); c.fill = chance(0.8); c.skill = pick([0, 1, 2, 77])
+            g.startLaser(c); p.did("laser start \(c)")
+        case 2, 3: g.joinLaser(g.laserMatches.keys.randomElement(using: &rng) ?? rid, team: pick([nil, 0, 1, 2, 3, 40, -2])); p.did("laser join")
+        case 4, 5: g.laserGo(); p.did("laser go")
+        case 6, 7, 8: for _ in 0..<Int.random(in: 1...5, using: &rng) { g.fireLaser() }; p.did("laser fire")
+        case 9: g.client?.send(.laserFire(rid, origin: wild(), dir: wild())); p.did("laser fire nonsense")
+        case 10: if chance(0.4) { g.leaveLaser(); p.did("laser leave") }
+        case 11: if chance(0.4) { g.newLaserMap(); p.did("new laser map") }
+        case 12: g.client?.send(.parkourEnd(rid, meters: pick([Float.nan, -1, 1e30, 40]))); g.client?.send(.parkourStart(rid)); p.did("parkour nonsense")
+        case 13:
+            if chance(0.5) { g.restartParkour(); p.did("parkour restart") }
+            else { g.setParkour(level: pick([1, 4, 10, -9, 99]), ramp: chance(0.5), newCourse: chance(0.5)); p.did("parkour settings") }
+        case 14:
+            if let pk = g.parkour, let me = g.me { g.putOnCourse(me, at: pk.course.stage(Int.random(in: 0...60, using: &rng)).spawn); p.did("teleport along the course (cheat)") }
+        default:
+            g.settings.effects = pick([-1, 0, 1, 2, 9]); g.settings.dofAmount = pick([0, 0.3, 1]); g.settings.dofAuto = chance(0.5)
+            g.settings.dofDistance = pick([0, 0.5, 5, 1e9]); g.settings.renderScale = pick([0, 0.5, 1, 2])
+            p.did("graphics settings")
         }
     }
 

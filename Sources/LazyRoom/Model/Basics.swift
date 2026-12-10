@@ -3,7 +3,7 @@ import SwiftUI
 import simd
 
 /// Protocol version; clients and hosts must match.
-let kProtocolVersion = 4   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit, 4: real jumps, stances, computers, pool, cooking, cats, chase arenas
+let kProtocolVersion = 5   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit, 4: real jumps, stances, computers, pool, cooking, cats, chase arenas, 5: parkour, laser tag, CPU players
 let kDefaultPort: UInt16 = 47474
 let kServiceType = "_lazyroom._tcp"
 
@@ -83,7 +83,8 @@ struct Pose: Codable, Equatable {
 
     func sanitized() -> Pose {
         func c(_ v: Float, _ lim: Float) -> Float { v.isFinite ? min(max(v, -lim), lim) : 0 }
-        return Pose(x: c(x, 50), y: c(y, 5), z: c(z, 50), yaw: c(yaw, 100), flags: flags & 0x7F)
+        // Parkour courses go on for a very long way, and some way up.
+        return Pose(x: c(x, 50), y: c(y, 60), z: c(z, 100_000), yaw: c(yaw, 100), flags: flags & 0x7F)
     }
 }
 

@@ -21,7 +21,7 @@ struct RoomScreen: View {
                 HStack(alignment: .bottom) {
                     ChatPanel()
                     Spacer()
-                    if let kind = game.heldKind {
+                    if let kind = game.heldKind, !game.laserPlaying {
                         HeldHint(kind: kind, charging: game.charging, firstPerson: game.firstPerson && game.mouseCaptured)
                         Spacer()
                     }
@@ -33,17 +33,21 @@ struct RoomScreen: View {
             // Maze timer / race panel and race invites: top middle, under the toolbar.
             VStack(spacing: 8) {
                 RaceInviteBanner()
+                LaserInviteBanner()
                 if let i = game.pendingInvite { ArcadeInviteBanner(invite: i) }
-                if let room = game.currentRoom, room.arena != nil, game.panel == nil { ChaseHUD(room: room) }
+                if let room = game.currentRoom, room.laser != nil { LaserHUD(room: room) }
+                else if let room = game.currentRoom, let info = room.parkour { ParkourHUD(room: room, info: info) }
+                else if let room = game.currentRoom, room.arena != nil, game.panel == nil { ChaseHUD(room: room) }
                 else if let room = game.currentRoom, room.hasCourse { MazeHUD(room: room) }
                 Spacer()
             }
             .padding(.top, 72)
 
             if game.firstPerson && !game.editMode && game.poolAiming == nil && game.panel == nil {
-                FirstPersonOverlay(captured: game.mouseCaptured)
+                FirstPersonOverlay(captured: game.mouseCaptured, armed: game.laserPlaying)
                     .allowsHitTesting(false)
             }
+            LaserOverlay().allowsHitTesting(false)
 
             if let hint = game.nearbyHint {
                 VStack {
@@ -94,7 +98,7 @@ struct RoomScreen: View {
     private var toolbar: some View {
         HStack(spacing: 8) {
             if game.settings.showFPS {
-                Text("\(game.fps) fps").font(.caption.monospacedDigit()).padding(.horizontal, 6)
+                Text("\(game.fps) fps" + (game.fps > 0 && !game.gpuNote.isEmpty ? " · \(game.gpuNote)" : "")).font(.caption.monospacedDigit()).padding(.horizontal, 6)
             }
             if let h = game.hosting {
                 Label(h.address.map { "Hosting · \($0)\(h.port == kDefaultPort ? "" : ":\(h.port)")" } ?? "Hosting", systemImage: "antenna.radiowaves.left.and.right")
@@ -111,7 +115,7 @@ struct RoomScreen: View {
             Toggle(isOn: $game.firstPerson) { Label("First person", systemImage: "eye") }
                 .toggleStyle(.button)
                 .disabled(game.mazeForcedFP)
-                .help(game.mazeForcedFP ? "Mazes and arenas are first person only." : "See through your avatar's eyes (V). Zooming all the way in or out also switches.")
+                .help(game.mazeForcedFP ? "Challenge rooms are first person only." : "See through your avatar's eyes (V). Zooming all the way in or out also switches.")
             Toggle(isOn: $game.editMode) { Label("Edit room", systemImage: "hammer.fill") }
                 .toggleStyle(.button)
                 .disabled(game.roomLock == .running)
@@ -172,7 +176,7 @@ struct HousePanel: View {
             Text("PEOPLE").font(.caption2.bold()).foregroundStyle(.secondary)
             ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-            ForEach(game.peers.values.sorted { $0.profile.name < $1.profile.name }) { p in
+            ForEach(game.peers.values.filter { !$0.isBot }.sorted { $0.profile.name < $1.profile.name }) { p in
                 HStack(spacing: 6) {
                     Circle().fill(p.profile.bodyColor.color).frame(width: 10, height: 10)
                     VStack(alignment: .leading, spacing: 0) {
@@ -191,7 +195,7 @@ struct HousePanel: View {
             }
             }
             }
-            .frame(height: min(CGFloat(game.peers.count) * 38, 152))
+            .frame(height: min(CGFloat(game.peers.values.filter { !$0.isBot }.count) * 38, 152))
             Divider()
             HStack(spacing: 2) {
                 ForEach(AvatarProfile.statusChoices.prefix(8), id: \.self) { e in
@@ -288,6 +292,7 @@ struct EmoteBar: View {
 /// Crosshair, plus a hint while the mouse isn't captured.
 struct FirstPersonOverlay: View {
     let captured: Bool
+    var armed = false
 
     var body: some View {
         ZStack {
@@ -300,7 +305,7 @@ struct FirstPersonOverlay: View {
 
             VStack {
                 Spacer()
-                Text(captured ? "Esc to free the mouse · W W sprint · Shift slow · Ctrl crouch · Space jump" : "Click to look around")
+                Text(captured ? (armed ? "Click: fire (hold to keep firing) · " : "") + "Esc to free the mouse · W W sprint · Shift slow · Ctrl crouch · Space jump" : "Click to look around")
                     .font(.callout.weight(.medium))
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.black.opacity(0.45), in: Capsule())
@@ -392,6 +397,8 @@ struct MazeHUD: View {
                 Text("⏱ " + formatTime(CACurrentMediaTime() - start))
                     .font(.title2.monospacedDigit().bold())
             }
+            Button("Stop this run") { game.setTimer(.idle) }.controlSize(.small)
+                .help("Gives up on this run, so the room can be edited again.")
         case .finished(let secs):
             Text("🏆 " + formatTime(secs) + " · back to the start pad to try again").font(.callout.bold())
         }
@@ -439,6 +446,7 @@ struct MazeHUD: View {
 struct RecordsList: View {
     let records: [MazeRecord]
     var title = "BEST TIMES"
+    var format: (Double) -> String = formatTime
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -451,7 +459,7 @@ struct RecordsList: View {
                     Text("\(i + 1).").frame(width: 18, alignment: .trailing)
                     Text(r.name + (r.race ? " 🏁" : ""))
                     Spacer()
-                    Text(formatTime(r.seconds)).monospacedDigit()
+                    Text(format(r.seconds)).monospacedDigit()
                 }
                 .font(.caption)
             }

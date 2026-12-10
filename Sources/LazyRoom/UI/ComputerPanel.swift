@@ -37,7 +37,7 @@ struct ComputerPanel: View {
     }
 
     private var others: [PeerInfo] {
-        game.peers.values.filter { $0.id != game.myID }.sorted { $0.profile.name < $1.profile.name }
+        game.peers.values.filter { $0.id != game.myID && !$0.isBot }.sorted { $0.profile.name < $1.profile.name }
     }
 
     private var desktop: some View {
@@ -131,6 +131,7 @@ struct GameTableView: View {
                     board(v)
                     if promotion != nil { promotionPicker }
                 }
+                .onChange(of: v.state) { promotion = nil }      // the question was about a position that's gone
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 12)
                 if !v.state.note.isEmpty { Text(v.state.note).font(.callout.bold()) }
@@ -245,6 +246,7 @@ struct GameTableView: View {
                     Button { if var m = promotion { m.c = t; promotion = nil; play(m) } } label: { Text(g).font(.system(size: 34)) }
                 }
             }
+            Button("Cancel") { promotion = nil; selected = nil }.keyboardShortcut(.cancelAction)
         }
         .padding(16)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
@@ -299,8 +301,8 @@ enum ArcadeBoards {
 
     static func seatColor(_ k: ArcadeKind, _ seat: Int) -> Color {
         switch k {
-        case .chess, .reversi, .gomoku, .go, .morris: return seat == 0 ? Color(white: 0.95) : Color(white: 0.12)
-        case .hex: return seat == 0 ? Color(white: 0.12) : Color(white: 0.95)
+        case .chess, .reversi, .morris: return seat == 0 ? Color(white: 0.95) : Color(white: 0.12)
+        case .hex, .gomoku, .go: return seat == 0 ? Color(white: 0.12) : Color(white: 0.95)
         case .checkers: return seat == 0 ? Color(red: 0.85, green: 0.2, blue: 0.2) : Color(white: 0.12)
         case .connectFour: return seat == 0 ? .red : .yellow
         default: return seat == 0 ? Color(red: 0.3, green: 0.65, blue: 1) : Color(red: 1, green: 0.5, blue: 0.3)
@@ -315,7 +317,7 @@ enum ArcadeBoards {
         case .morris: return (7, 7)
         case .dotsAndBoxes: return (5, 5)
         case .memory: return (6, 6)
-        case .nim: return (7, 4)
+        case .nim: return (8, 4)
         case .hex: return (17, 11)
         default: return (k.shape.w, k.shape.h)
         }
@@ -589,8 +591,7 @@ enum ArcadeBoards {
         case .nim:
             for row in 0..<4 {
                 text("\(st.cells[row])", rect(0, row), size: c * 0.35)
-                for k in 0..<min(st.cells[row], 6) { disc(1 + k, row, Color(red: 0.95, green: 0.78, blue: 0.25), scale: 0.62) }
-                if st.cells[row] > 6 { text("+\(st.cells[row] - 6)", rect(6, row), size: c * 0.25) }
+                for k in 0..<min(st.cells[row], 7) { disc(1 + k, row, Color(red: 0.95, green: 0.78, blue: 0.25), scale: 0.62) }
             }
         }
     }

@@ -25,7 +25,7 @@ final class RoomClient {
                                   role: .client(code: code), maxInbound: kMaxHostMessage, maxQueued: 4 << 20)
         conn = fc
         fc.onReady = { [weak fc] in
-            if let f = Wire.json(ClientMsg.hello(version: kProtocolVersion, profile: profile)) { fc?.send(f) }
+            if let f = Wire.json(ClientMsg.hello(version: kProtocolVersion, profile: profile)) { fc?.sendNow(f) }
         }
         fc.onFrame = { [weak self] kind, data in
             guard let self else { return }
@@ -59,12 +59,12 @@ final class RoomClient {
 
     func send(_ msg: ClientMsg) {
         guard let f = Wire.json(msg) else { return }
-        queue.async { [weak self] in self?.conn?.send(f) }
+        conn?.send(f)
     }
 
     func sendPose(_ p: Pose) {
         let f = Wire.poseFrame(p)
-        queue.async { [weak self] in self?.conn?.send(f) }
+        conn?.send(f)
     }
 
     func close() {
@@ -80,7 +80,7 @@ final class RoomClient {
         // leaving a ghost connection (and a ghost player) on the host.
         let c = conn
         conn = nil
-        queue.async { c?.close(nil) }
+        c?.closeSoon(nil)
     }
 }
 
@@ -258,7 +258,13 @@ enum WorldStore {
         // Refuse absurdly large files rather than decoding them into memory.
         if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int, size > 64 << 20 { return nil }
         guard let d = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode([Room].self, from: d)
+        if let rooms = try? JSONDecoder().decode([Room].self, from: d) { return rooms }
+        // Can't be read (damaged, or from a newer version). The next save would overwrite it, so
+        // put it aside instead of losing it, and fall back on the copy from an hour ago.
+        let aside = url.deletingLastPathComponent().appendingPathComponent("rooms.unreadable.json")
+        try? FileManager.default.removeItem(at: aside)
+        try? FileManager.default.moveItem(at: url, to: aside)
+        return (try? Data(contentsOf: backupURL)).flatMap { try? JSONDecoder().decode([Room].self, from: $0) }
     }
 
     /// The copy kept before the last overwrite, in case a host wiped or vandalized the rooms.
@@ -279,12 +285,14 @@ enum WorldStore {
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             guard let d = try? enc.encode(rooms) else { return }
             // Keep the previous version once per hour at most, so a burst of saves can't rotate it away.
+            // (A copy keeps the original's date, so the copy is stamped with the time it was made.)
             let b = backupURL
             let fm = FileManager.default
             let backupAge = ((try? fm.attributesOfItem(atPath: b.path)[.modificationDate]) as? Date).map { -$0.timeIntervalSinceNow } ?? .infinity
             if backupAge > 3600, fm.fileExists(atPath: u.path) {
                 try? fm.removeItem(at: b)
                 try? fm.copyItem(at: u, to: b)
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: b.path)
             }
             try? d.write(to: u, options: .atomic)
         }

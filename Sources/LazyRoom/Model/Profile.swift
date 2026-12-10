@@ -96,4 +96,7 @@ struct PeerInfo: Codable, Equatable, Identifiable {
     var profile: AvatarProfile
     var roomID: UInt32
     var pose: Pose
+    var bot: Bool? = nil     // a CPU player in a laser tag match, run by the host
+
+    var isBot: Bool { bot == true }
 }

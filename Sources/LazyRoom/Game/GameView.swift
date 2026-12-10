@@ -14,6 +14,7 @@ final class GameView: MTKView {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var keyUpMonitor: Any?
     private var throwingWithMouse = false
+    private var firingWithMouse = false
     private(set) var mouseCaptured = false
     private var skipNextLook = false
     /// Drives drawing. A display link from the view follows whatever screen the window is on
@@ -58,6 +59,7 @@ final class GameView: MTKView {
                 // during a ⌘-shortcut would stay "held" and the avatar would keep walking.
                 self.game.forgetHeldKeys()      // T's key-up won't come either
             }
+            if e.type == .flagsChanged { self.game.wake() }   // crouching has to work from a standstill
             return e
         }
         // The real answer to "is that key still down?", asked every tick (see pollHeldKeys).
@@ -148,7 +150,9 @@ final class GameView: MTKView {
     /// Full frame rate while things move; a gentle 30 fps when only effects animate.
     /// The display link takes the new rate on its next frame; no restart needed.
     func setFrameRate(fast: Bool) {
-        let fps = fast ? game.settings.maxFPS : min(30, game.settings.maxFPS)
+        let screen = max(30, window?.screen?.maximumFramesPerSecond ?? 60)
+        let cap = game.settings.maxFPS == 0 ? screen : min(screen, game.settings.maxFPS)
+        let fps = fast ? cap : min(30, cap)
         guard let link, linkFPS != fps else { return }
         linkFPS = fps
         link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(fps, 30)), maximum: Float(fps), preferred: Float(fps))
@@ -176,6 +180,7 @@ final class GameView: MTKView {
     private func resetKeys() {
         game.forgetHeldKeys()
         throwingWithMouse = false
+        game.laserTrigger = false
     }
 
     /// Called every game tick: modifiers and mouse buttons have the same missed-release problem
@@ -186,6 +191,7 @@ final class GameView: MTKView {
         game.shiftHeld = flags.contains(.shift)
         game.ctrlHeld = flags.contains(.control)
         if NSEvent.pressedMouseButtons & 1 == 0 {
+            if firingWithMouse { firingWithMouse = false; game.laserTrigger = false }
             if throwingWithMouse {
                 throwingWithMouse = false
                 game.releaseThrow()
@@ -201,7 +207,11 @@ final class GameView: MTKView {
     }
 
     private func updateDrawableSize() {
-        let scale = (window?.backingScaleFactor ?? 2) * CGFloat(game.settings.renderScale)
+        // With effects on, the window always gets its full resolution and only the picture behind the
+        // name tags is drawn at the chosen scale. With everything off there is no "behind".
+        let s0 = game.settings
+        let inWindow = FrameScene.usesPost(effects: s0.effects, dof: s0.dofAmount) || s0.renderScale == 0 ? 1 : s0.renderScale
+        let scale = (window?.backingScaleFactor ?? 2) * CGFloat(inWindow)
         let s = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
         if drawableSize != s { drawableSize = s }
     }
@@ -299,6 +309,11 @@ final class GameView: MTKView {
         }
         // A key repeat is not a press: it must never bring back a key we've decided is up.
         if e.isARepeat { return }
+        // Behind an open panel nothing else listens to the keys.
+        if game.panel != nil {
+            if k == Key.esc || k == Key.e { game.panel = nil }
+            return
+        }
         switch k {
         case Key.w, Key.a, Key.s, Key.d, Key.up, Key.down, Key.left, Key.right:
             game.keyPressed(k)
@@ -320,17 +335,23 @@ final class GameView: MTKView {
         case Key.v: game.firstPerson.toggle()
         case Key.g: game.grabOrDrop()
         case Key.q: game.dropHeld()
-        case Key.f: game.useHeld()
-        case Key.t:
+        case Key.f, Key.t:
+            if game.laserPlaying {
+                game.keyPressed(k)
+                game.laserTrigger = true
+                game.fireLaser()
+                return
+            }
+            if k == Key.f { game.useHeld(); return }
             game.keyPressed(k)            // so the poll can notice its release too
             game.beginThrowCharge()
         case Key.r where game.editMode: game.rotateSelected()
+        case Key.r where game.parkour != nil: game.restartParkour()
         case Key.del where game.editMode, Key.fwdDel where game.editMode: game.deleteSelected()
         case Key.esc:
             game.cancelWalk()
             resetKeys()                   // "pausing" with a key held: its key-up may land elsewhere
-            if game.panel != nil { game.panel = nil }
-            else if game.poolAiming != nil { game.closePool() }
+            if game.poolAiming != nil { game.closePool() }
             else if mouseCaptured { releaseMouse() } else if game.selectedItemID != nil { game.selectedItemID = nil } else if game.editMode { game.editMode = false }
         default: break   // unmapped keys do nothing (passing them on makes macOS beep)
         }
@@ -359,6 +380,14 @@ final class GameView: MTKView {
         window?.makeFirstResponder(self)
         if mouseCaptured, game.poolAiming != nil {
             game.poolChargeBegin(viaMouse: true)
+            downPoint = nil
+            return
+        }
+        if mouseCaptured, game.laserPlaying {
+            game.laserTrigger = true          // held down: keeps firing
+            firingWithMouse = true
+            game.fireLaser()
+            game.wake()
             downPoint = nil
             return
         }

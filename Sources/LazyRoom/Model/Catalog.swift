@@ -42,6 +42,7 @@ enum FurnitureKind: String, Codable, CaseIterable, Identifiable {
     case fogMachine, bubbleMachine, sparkFountain, confettiCannon, campfire
     case arcadeCabinet, stove, poolTable
     case lowWall, crawlWall, energyDrink
+    case laserBase
     case hedge, mazeShelf, crateWall, arcadeWall, mazePillar, mazeStart, mazeGoal, teleporter
 
     var id: String { rawValue }
@@ -57,6 +58,9 @@ enum FurnitureKind: String, Codable, CaseIterable, Identifiable {
 
     /// Chase arena pieces: their own section of the editor.
     var isArenaPiece: Bool { self == .lowWall || self == .crawlWall || self == .energyDrink }
+
+    /// Only laser tag maps have these; placing one anywhere else would do nothing.
+    var isLaserPiece: Bool { self == .laserBase }
 
     /// Height of the surface you can land on. Backrests, monitors and the like don't count:
     /// you stand on the seat or the desktop.
@@ -314,6 +318,19 @@ enum FurnitureCatalog {
                                             P(.cylinder, [0, 0.49, 0], [0.11, 0.03, 0.11], .fixed(0xC8CCD2)),
                                         ], effects: [Effect(type: .swirl, pos: [0, 0.05, 0], useItemColor: true)])
 
+        // A team's home base: shoot the glowing core.
+        d[.laserBase] = FurnitureSpec(label: "Home base", symbol: "target", defaultColor: RGB(hex: 0xFF4B4B),
+                                      half: [0.5, 0.5], height: 2.1, solid: true, seats: [], seatHeight: 0, parts: [
+                                          P(.cylinder, [0, 0.12, 0], [1.0, 0.24, 1.0], .fixed(0x23252E)),
+                                          P(.cylinder, [0, 0.26, 0], [0.86, 0.05, 0.86], .primaryGlow(0.9)),
+                                          P(.cylinder, [0, 1.15, 0], [0.5, 1.7, 0.5], .primaryGlow(0.75)),
+                                          P(.cylinder, [0, 2.03, 0], [0.8, 0.14, 0.8], .fixed(0x23252E)),
+                                          P(.cube, [0.38, 1.1, 0], [0.07, 1.8, 0.07], .fixed(0x3A3D4A)),
+                                          P(.cube, [-0.38, 1.1, 0], [0.07, 1.8, 0.07], .fixed(0x3A3D4A)),
+                                          P(.cube, [0, 1.1, 0.38], [0.07, 1.8, 0.07], .fixed(0x3A3D4A)),
+                                          P(.cube, [0, 1.1, -0.38], [0.07, 1.8, 0.07], .fixed(0x3A3D4A)),
+                                      ])
+
         // ---- Maze pieces. A wall piece fills the gap between two pillars 1.5 m apart.
         let wallHalf: SIMD2<Float> = [0.62, 0.14]
         d[.hedge] = FurnitureSpec(label: "Hedge wall", symbol: "leaf.fill", defaultColor: RGB(hex: 0x5BA653),
@@ -346,7 +363,7 @@ enum FurnitureCatalog {
                                            P(.cube, [0, 1.15, 0], [1.24, 2.3, 0.26], .primary(1)),
                                            P(.cube, [0, 0.42, 0], [1.24, 0.05, 0.28], .glow(0x22D3EE, 0.95)),
                                            P(.cube, [0, 1.62, 0], [1.24, 0.05, 0.28], .glow(0xFF4FD8, 0.95)),
-                                           P(.cube, [0, 2.28, 0], [1.24, 0.04, 0.27], .glow(0xA3E635, 0.8)),
+                                           P(.cube, [0, 2.285, 0], [1.24, 0.05, 0.27], .glow(0xA3E635, 0.8)),
                                        ])
         d[.mazePillar] = FurnitureSpec(label: "Pillar", symbol: "rectangle.portrait.fill", defaultColor: RGB(hex: 0x6B6B70),
                                        half: [0.17, 0.17], height: 2.45, solid: true, seats: [], seatHeight: 0, parts: [

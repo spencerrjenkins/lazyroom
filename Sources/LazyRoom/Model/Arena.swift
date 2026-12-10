@@ -29,6 +29,7 @@ let kLurkerExtraEvery: Double = 30
 let kLurkerMax = 8
 let kSprintStaminaSeconds: Float = 6
 let kDrinkBonusSeconds: Double = 5
+let kDrinkRespawnSeconds: Double = 20   // an emptied stand gets a new can after this long
 let kLurkerFaces = 5
 
 /// Builds chase arenas out of furniture: scattered cover you can run around, low walls to jump

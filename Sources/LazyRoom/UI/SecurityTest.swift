@@ -161,12 +161,12 @@ enum SecurityTest {
             }
         }
         // Valid messages with a huge claimed count but cut short.
-        let snap = Wire.snapshotFrame((0..<50).map { (UInt32($0), Pose(x: 1, y: 0, z: 1, yaw: 0, flags: 0)) }).payload
+        let snap = Wire.snapshotFrame((0..<50).map { (UInt32($0), Pose(x: 1, y: 0, z: 1, yaw: 0, flags: 0)) }).payload!
         for n in 0..<snap.count { total += Wire.readSnapshot(snap.prefix(n)).count }
         var lying = snap
         lying[0] = 0xFF; lying[1] = 0xFF
         expect(Wire.readSnapshot(lying).count == 50, "a snapshot lying about its length reads only what's there")
-        let nanProps = Wire.propsFrame([(1, SIMD3(.nan, 0, 0)), (2, SIMD3(1e30, 0, 0))]).payload
+        let nanProps = Wire.propsFrame([(1, SIMD3(.nan, 0, 0)), (2, SIMD3(1e30, 0, 0))]).payload!
         let props = Wire.readProps(nanProps)
         expect(props.count == 1 && abs(props[0].1.x) <= 60, "NaN and far-away toy positions are dropped or clamped")
 
@@ -191,10 +191,21 @@ enum SecurityTest {
             .houseOptions(HouseOptions(unlimitedDrones: true)),
             .soloRunners(room: 1, ids: [1]),
             .roomUpserted(ArenaGenerator.makeRoom(name: "a", size: .small, seed: 1)),
+            .laserMatch(room: 1, match: LaserMatch(phase: .running, organizer: 1, organizerName: "a", config: LaserConfig(),
+                                                   players: [LaserPlayer(id: 1, name: "a", team: 0), LaserPlayer(id: kFirstBotID, name: "b", team: 1, cpu: true, score: 20, downFor: 4)],
+                                                   bases: [LaserBaseState(team: 0, item: 5, downFor: 3, hitsBy: [0, 2])], teamScores: [10, 20], remaining: 200, winners: [1], verdict: "x")),
+            .laserShot(room: 1, shot: LaserShot(shooter: 1, from: [0, 1, 0], to: [4, 1, 0], player: 2, part: .head, points: 20)),
+            .laserSpawn(room: 1, pose: Pose(x: 1, y: 0, z: 1, yaw: 0, flags: 0)),
+            .houseClock(12.5),
+            .roomUpserted(.parkourRoom(name: "p", info: ParkourInfo(seed: 1, level: 5, ramp: true))),
         ]
-        var decoded = 0
-        for m in samples {
-            let base = [UInt8](try! enc.encode(m))
+        let asks: [ClientMsg] = [
+            .laserStart(1, LaserConfig()), .laserJoin(1, team: 2), .laserFire(1, origin: [0, 1, 0], dir: [0, 0, 1]), .laserGo(1), .laserLeave(1), .laserNewMap(1),
+            .parkourStart(1), .parkourEnd(1, meters: 50), .regenParkour(1, ParkourInfo(seed: 1, level: 3, ramp: false)),
+        ]
+        var decoded = 0, absurd = false
+        let bases = samples.map { [UInt8](try! enc.encode($0)) } + asks.map { [UInt8](try! enc.encode($0)) }
+        for base in bases {
             for _ in 0..<1500 {
                 var b = base
                 for _ in 0..<Int.random(in: 1...6, using: &rng) {
@@ -209,15 +220,23 @@ enum SecurityTest {
                 }
                 if let msg = try? JSONDecoder().decode(ServerMsg.self, from: Data(b)) {
                     decoded += 1
-                    _ = msg.sanitized()
+                    if case let .laserMatch(_, m?)? = msg.sanitized() { absurd = absurd || m.players.count > 20 || m.winners.contains { $0 < 0 || $0 > 20 } || !m.remaining.isFinite }
                 }
                 _ = try? JSONDecoder().decode(ClientMsg.self, from: Data(b))
             }
         }
+        expect(!absurd, "no mutant laser match gets through with impossible numbers")
+        // Configs and courses from a client that makes things up.
+        for _ in 0..<2000 {
+            func wild() -> Int { [0, -1, 1, 2, 3, 4, 5, 20, 21, 1_000_000, Int.max, Int.min].randomElement()! }
+            var c = LaserConfig(); c.teams = wild(); c.perTeam = wild(); c.solo = wild(); c.skill = wild()
+            let s = c.sanitized(), p = ParkourInfo(seed: 1, level: wild(), ramp: true).sanitized()
+            if s.capacity > 20 || s.capacity < 2 || !(1...10).contains(p.level) { expect(false, "wild settings are tamed: \(c)"); break }
+        }
         // Deep nesting must fail cleanly, not blow the stack.
         let deep = Data((String(repeating: "[", count: 100_000) + String(repeating: "]", count: 100_000)).utf8)
         expect((try? JSONDecoder().decode(ClientMsg.self, from: deep)) == nil, "deeply nested JSON is refused without crashing")
-        expect(true, "fuzzed 46 000 binary and 6 000 JSON messages without a crash (\(total) entries, \(decoded) mutants still decoded)")
+        expect(true, "fuzzed 46 000 binary and \(bases.count * 1500) JSON messages without a crash (\(total) entries, \(decoded) mutants still decoded)")
     }
 
     // MARK: Network

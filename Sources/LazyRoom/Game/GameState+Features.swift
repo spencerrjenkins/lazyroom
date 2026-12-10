@@ -169,6 +169,11 @@ extension GameState {
         lurkers.removeAll()
         pickupSentAt.removeAll()
         stamina = 1
+        // A game may have been going on in here while we were elsewhere: take its balls as they are now.
+        for t in currentRoom?.items ?? [] where t.kind == .poolTable {
+            poolBalls[t.id] = nil
+            if let info = poolInfos[t.id] { syncPoolBalls(info) }
+        }
         enforceEditLock()
     }
 
@@ -178,6 +183,7 @@ extension GameState {
     var roomLock: EditLock {
         guard let room = currentRoom else { return .none }
         if let r = races[room.id], r.race.phase != .done { return .running }
+        if let m = laserMatches[room.id]?.match, m.phase != .done { return .running }
         if soloRunners[room.id]?.isEmpty == false { return .running }
         return room.isChallenge ? .layout : .none
     }
@@ -255,6 +261,7 @@ extension GameState {
 
     var isAirborne: Bool {
         guard let me, let room = currentRoom, me.emote != .sit else { return false }
+        if let pk = parkour { return pk.body.grounded == nil }
         return vertVel != 0 || me.pos.y > groundHeight(at: SIMD2(me.pos.x, me.pos.z), feet: me.pos.y, room: room) + 0.01
     }
 
@@ -271,6 +278,7 @@ extension GameState {
 
     func launchJump(_ me: AvatarState, now: Double) {
         vertVel = kJumpVelocity
+        parkour?.body.jump()
         jumpBufferedAt = -10
         me.emote = .jump
         me.emoteStart = now
@@ -288,10 +296,13 @@ extension GameState {
             if now - jumpBufferedAt < kJumpBuffer, !raceFrozen, poolAiming == nil, panel == nil { launchJump(me, now: now); return true }
             return false
         }
+        let before = me.pos.y
         vertVel -= kGravity * dt
         me.pos.y += vertVel * dt
         if me.pos.y > kMaxFeetHeight { me.pos.y = kMaxFeetHeight; vertVel = min(vertVel, 0) }
-        let below = groundHeight(at: at, feet: me.pos.y, room: room)
+        // Measured from where the feet were: at 30 fps a fall goes 15 cm per frame, right past the
+        // top of a couch, and would end up inside it.
+        let below = groundHeight(at: at, feet: max(before, me.pos.y), room: room)
         if me.pos.y <= below && vertVel <= 0 {
             me.pos.y = below
             vertVel = 0
@@ -309,7 +320,7 @@ extension GameState {
     func currentStance(input: SIMD2<Float>, room: Room, now: Double, dt: Float) -> (speed: Float, crouching: Bool, sprinting: Bool) {
         guard let me else { return (kWalkSpeed, false, false) }
         let at = SIMD2(me.pos.x, me.pos.z)
-        let crouch = me.emote != .sit && (ctrlHeld || insideCrawlWall(at, room: room))
+        let crouch = me.emote != .sit && (ctrlHeld || insideCrawlWall(at, room: room) || (me.crouching && parkourCramped))
         let moving = simd_length_squared(input) > 0
         if !keys.contains(Key.w) && !keys.contains(Key.up) { sprintLatched = false }
         var sprint = sprintLatched && moving && !crouch && !shiftHeld
@@ -375,7 +386,7 @@ extension GameState {
     }
 
     func use(_ item: RoomItem) {
-        guard let i = item.kind.interaction else { return }
+        guard let i = item.kind.interaction, !racing, !laserPlaying else { return }   // no cooking while being chased
         if me?.emote == .sit, i != .computer, let me { standUp(me) }
         switch i {
         case .computer: panel = .computer
@@ -399,17 +410,30 @@ extension GameState {
         if startWalk(to: spot) { interactTarget = item.id }
     }
 
-    /// E: sit if a seat's right here, otherwise use what's next to you, otherwise sit further away.
-    func useKey() {
-        guard let me, let room = currentRoom else { return }
-        if me.emote == .sit { toggleSit(); return }
+    enum UseAction: Equatable { case use(RoomItem), sit, stand }
+
+    /// What E does right now. The hint on screen and the key itself both ask this, so they agree.
+    func useAction() -> UseAction? {
+        guard let me, let room = currentRoom, room.parkour == nil else { return nil }
         let here = SIMD2(me.pos.x, me.pos.z)
-        let seatClose = room.items.contains { $0.seats.contains { simd_distance($0.pos, here) < 0.75 } }
-        if !seatClose, let item = interactables(room).map({ ($0, edgeDistance($0, here)) }).filter({ $0.1 < 1.0 }).min(by: { $0.1 < $1.1 })?.0 {
-            use(item)
-            return
+        let near = racing || laserPlaying ? nil
+            : interactables(room).map { ($0, edgeDistance($0, here)) }.filter { $0.1 < 1.0 }.min { $0.1 < $1.1 }?.0
+        if me.emote == .sit {
+            // In a desk chair, the computer is right there (walking or jumping gets you up).
+            if let d = interactables(room).filter({ $0.kind.interaction == .computer && edgeDistance($0, here) < 1.0 })
+                .min(by: { edgeDistance($0, here) < edgeDistance($1, here) }) { return .use(d) }
+            return .stand
         }
-        toggleSit()
+        if room.items.contains(where: { $0.seats.contains { simd_distance($0.pos, here) < 0.75 } }) { return .sit }
+        return near.map { .use($0) }
+    }
+
+    func useKey() {
+        switch useAction() {
+        case .use(let item): use(item)
+        case .sit, .stand: toggleSit()
+        case nil: if parkour == nil { toggleSit() }       // a seat a little farther away, or a hint
+        }
     }
 
     func hintText(for item: RoomItem) -> String {
@@ -438,8 +462,10 @@ extension GameState {
         // What can E use here?
         var hint: String?
         if panel == nil, poolAiming == nil, !editMode {
-            if let it = interactables(room).map({ ($0, edgeDistance($0, at)) }).filter({ $0.1 < 1.0 }).min(by: { $0.1 < $1.1 })?.0 {
-                hint = hintText(for: it)
+            switch useAction() {
+            case .use(let it): hint = hintText(for: it)
+            case .sit where interactables(room).contains(where: { edgeDistance($0, at) < 1.0 }): hint = "E: sit down"
+            default: break
             }
         }
         if hint != nearbyHint { nearbyHint = hint }
@@ -474,6 +500,7 @@ extension GameState {
 
         case .arcadeTable(let t):
             arcadeTables[t.id] = t
+            if !t.open, pendingInvite?.table == t.id { pendingInvite = nil }   // someone else took the seat
             if t.seats.contains(myID), panel == .computer, openTable == nil { openTable = t.id }
         case .arcadeTableGone(let id):
             arcadeTables[id] = nil
@@ -567,7 +594,7 @@ extension GameState {
             }
             if rid == currentRoomID && before != set { touchRoom() }
         default:
-            break
+            handleChallenge(msg)
         }
     }
 
@@ -661,7 +688,7 @@ extension GameState {
 
     func poolLook(dx: Float, dy: Float) {
         lastCameraInput = CACurrentMediaTime()
-        poolAim.angle = wrapAngle(poolAim.angle - dx * 0.0016 * settings.mouseSensitivity)
+        poolAim.angle = wrapAngle(poolAim.angle + dx * 0.0016 * settings.mouseSensitivity)
         wake()
     }
 
@@ -869,6 +896,7 @@ extension GameState {
 
     func updateCats(room: Room, dt: Float, now: Double) -> Bool {
         var active = false
+        if room.parkour != nil { cats.removeAll(); return false }   // cats have more sense than that
         for id in Array(cats.keys) where avatars[id]?.profile.cat == nil { cats[id] = nil }
         for a in avatars.values {
             guard let profile = a.profile.cat else { continue }
@@ -879,7 +907,10 @@ extension GameState {
                 cats[a.id] = cat
             }
             if stepCat(cat, profile: profile, owner: a, room: room, dt: dt, now: now) { active = true }
-            if let until = Optional(cat.bubbleUntil), cat.bubbleText != nil, now > until { cat.bubbleText = nil; active = true }
+            if cat.bubbleText != nil {
+                active = true       // keep going until it's gone, even if the cat's asleep
+                if now > cat.bubbleUntil { cat.bubbleText = nil }
+            }
         }
         return active
     }
@@ -1070,7 +1101,7 @@ extension GameState {
 
     func featureViolations(room: Room, me: AvatarState) -> [String] {
         var v: [String] = []
-        if me.pos.y > kMaxFeetHeight + 0.01, me.emote != .sit { v.append("feet above the jump ceiling: \(me.pos.y)") }
+        if room.parkour == nil, me.pos.y > kMaxFeetHeight + 0.01, me.emote != .sit { v.append("feet above the jump ceiling: \(me.pos.y)") }
         if !vertVel.isFinite { v.append("vertical velocity not finite") }
         if me.emote == .sit && vertVel != 0 { v.append("falling while seated") }
         if let id = poolAiming, !room.items.contains(where: { $0.id == id }) { v.append("aiming at a pool table that isn't in this room") }

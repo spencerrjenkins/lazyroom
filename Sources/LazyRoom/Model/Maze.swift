@@ -12,7 +12,7 @@ struct MazeInfo: Codable, Equatable {
 /// A best time on the room's leaderboard.
 struct MazeRecord: Codable, Equatable, Identifiable {
     var name: String
-    var seconds: Double
+    var seconds: Double     // in parkour rooms: meters; in laser tag rooms: points
     var race: Bool
     var id: String { "\(name)|\(seconds)" }
 }
@@ -64,7 +64,7 @@ extension Room {
     /// Keeps the fastest `kMaxRecords` times.
     mutating func addRecord(_ r: MazeRecord) {
         records.append(r)
-        if arena != nil { records.sort { $0.seconds > $1.seconds } } else { records.sort { $0.seconds < $1.seconds } }
+        if biggestRecordWins { records.sort { $0.seconds > $1.seconds } } else { records.sort { $0.seconds < $1.seconds } }
         if records.count > kMaxRecords { records.removeLast(records.count - kMaxRecords) }
     }
 }

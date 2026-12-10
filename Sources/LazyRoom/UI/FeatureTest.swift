@@ -23,6 +23,11 @@ enum FeatureTest {
         // The simulated players save profiles and options; put this binary's settings back afterwards.
         let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
         let savedPrefs = UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
+        print("— the engine"); engine()
+        print("— parkour"); parkour()
+        print("— laser tag"); laser()
+        print("— computer opponents"); tactics()
+        if CommandLine.arguments.contains("--offline") { print(failed == 0 ? "PASSED" : "FAILED (\(failed))"); exit(failed == 0 ? 0 : 1) }
         print("— board game rules"); rules()
         print("— pool table"); pool()
         print("— cooking"); cooking()
@@ -447,7 +452,7 @@ enum FeatureTest {
         // Stance flags survive the wire, for other people's screens.
         let p = Pose(x: 0, y: 0, z: 0, yaw: 0, flags: Pose.flags(walking: true, emote: .none, seq: false, crouching: true, sprinting: true))
         var o = 0
-        let f2 = Wire.poseFrame(p).payload
+        let f2 = Wire.poseFrame(p).payload!
         o = f2.startIndex
         let back = Wire.readPose(f2, at: &o)?.sanitized()
         expect(back?.crouching == true && back?.sprinting == true && back?.walking == true, "crouching and sprinting reach other players")
@@ -789,6 +794,10 @@ enum FeatureTest {
         wait(both, 1) { !B.houseOptions.unlimitedDrones }
         B.client?.send(.removeProp(room: kitchen.id, prop: 939_393))
 
+        // — Laser tag and parkour.
+        laserNetwork(A, B)
+        if CommandLine.arguments.contains("--laser-only") { print(failed == 0 ? "PASSED" : "FAILED (\(failed))"); exit(failed == 0 ? 0 : 1) }
+
         // — The chase.
         A.createRoom(name: "Arena", template: .arena, mazeSize: .small, arenaSize: .small)
         guard wait(both, 3, until: { A.rooms.contains { $0.name == "Arena" } && B.rooms.contains { $0.name == "Arena" } }), let arena = A.rooms.first(where: { $0.name == "Arena" }) else {
@@ -807,6 +816,17 @@ enum FeatureTest {
         wait(both, 0.4) { false }
         expect(A.rooms.first { $0.id == arena.id }?.items == items, "arena layouts are locked too")
         expect(wait(both, 6) { !A.lurkers.isEmpty && !B.lurkers.isEmpty }, "lurkers appear on both Macs")
+        // Drink one, and it's back a little later.
+        if let can = items.first(where: { $0.kind == .energyDrink }), let sv = A.server {
+            let was = A.me!.pos
+            A.me!.pos = [can.x + 0.2, 0, can.z]; A.me!.targetPos = A.me!.pos
+            wait(both, 0.4) { B.consumedPickups[arena.id]?.contains(can.id) == true }
+            A.client?.send(.arenaPickup(room: arena.id, item: can.id))
+            expect(wait(both, 2) { B.consumedPickups[arena.id]?.contains(can.id) == true }, "a drink someone takes is gone for everyone")
+            A.me!.pos = was; A.me!.targetPos = was
+            sv.queue.sync { if sv.chases[arena.id]?.consumed[can.id] != nil { sv.chases[arena.id]?.consumed[can.id] = sv.now + 0.5 } }
+            expect(wait(both, 4) { B.consumedPickups[arena.id]?.contains(can.id) != true }, "and grows back (after \(Int(kDrinkRespawnSeconds)) s in a real game)")
+        }
         var scared = false, danger = false
         // Nobody moves. It should not take long.
         let over = wait(both, 80) {

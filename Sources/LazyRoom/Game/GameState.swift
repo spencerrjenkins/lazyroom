@@ -144,44 +144,87 @@ struct ChatLine: Identifiable, Equatable {
 }
 
 struct RenderSettings: Codable, Equatable {
-    var renderScale: Float = 0.75     // fraction of the screen's native pixels
+    /// Fraction of the screen's native pixels; 0 = automatic (whatever the GPU can keep up with, up to 2×).
+    var renderScale: Float = 0
     var msaa = true
-    var maxFPS = 60
+    var maxFPS = 0                    // 0 = as fast as the display goes
+    /// Light and shadow: 0 off, 1 standard, 2 ultra.
+    var effects = 2
     var showFPS = false
     var mouseSensitivity: Float = 1.0
     var invertY = false
+    // Depth of field.
+    var dofAmount: Float = 0          // 0 = off ... 1 = a very expensive lens
+    var dofAuto = true                // focus on what you look at
+    var dofDistance: Float = 5        // meters, when not automatic
+    /// Which generation of the renderer these were chosen for (see load).
+    var engine = RenderSettings.currentEngine
 
-    init(renderScale: Float = 0.75, msaa: Bool = true, maxFPS: Int = 60, showFPS: Bool = false) {
-        self.renderScale = renderScale; self.msaa = msaa; self.maxFPS = maxFPS; self.showFPS = showFPS
+    static let currentEngine = 2
+    static let scales: [Float] = [0, 0.5, 0.75, 1, 1.5, 2]
+    static let frameRates = [0, 30, 60, 120]
+
+    init(renderScale: Float = 0, msaa: Bool = true, maxFPS: Int = 0, effects: Int = 2, showFPS: Bool = false) {
+        self.renderScale = renderScale; self.msaa = msaa; self.maxFPS = maxFPS; self.effects = effects; self.showFPS = showFPS
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let scale = try c.decodeIfPresent(Float.self, forKey: .renderScale) ?? 0.75
-        renderScale = scale.isFinite ? [0.5, 0.75, 1.0].min { abs($0 - scale) < abs($1 - scale) }! : 0.75
-        msaa = try c.decodeIfPresent(Bool.self, forKey: .msaa) ?? true
+        func f(_ k: CodingKeys, _ d: Float, _ r: ClosedRange<Float>) throws -> Float {
+            let v = try c.decodeIfPresent(Float.self, forKey: k) ?? d
+            return v.isFinite ? min(max(v, r.lowerBound), r.upperBound) : d
+        }
         // Stored values are snapped to what the settings screen offers.
-        let fps = try c.decodeIfPresent(Int.self, forKey: .maxFPS) ?? 60
-        maxFPS = [30, 60, 120].min { abs($0 - fps) < abs($1 - fps) }!
+        let scale = try f(.renderScale, 0, 0...2)
+        renderScale = Self.scales.min { abs($0 - scale) < abs($1 - scale) }!
+        msaa = try c.decodeIfPresent(Bool.self, forKey: .msaa) ?? true
+        let fps = try c.decodeIfPresent(Int.self, forKey: .maxFPS) ?? 0
+        maxFPS = Self.frameRates.min { abs(Double($0) - Double(fps)) < abs(Double($1) - Double(fps)) }!
+        effects = min(max(try c.decodeIfPresent(Int.self, forKey: .effects) ?? 2, 0), 2)
         showFPS = try c.decodeIfPresent(Bool.self, forKey: .showFPS) ?? false
-        let sens = try c.decodeIfPresent(Float.self, forKey: .mouseSensitivity) ?? 1.0
-        mouseSensitivity = sens.isFinite ? min(max(sens, 0.2), 3) : 1
+        mouseSensitivity = try f(.mouseSensitivity, 1, 0.2...3)
         invertY = try c.decodeIfPresent(Bool.self, forKey: .invertY) ?? false
+        dofAmount = try f(.dofAmount, 0, 0...1)
+        dofAuto = try c.decodeIfPresent(Bool.self, forKey: .dofAuto) ?? true
+        dofDistance = try f(.dofDistance, 5, 1...30)
+        engine = try c.decodeIfPresent(Int.self, forKey: .engine) ?? 1
     }
 
     static let presets: [(String, RenderSettings)] = [
-        ("Battery saver", RenderSettings(renderScale: 0.5, msaa: false, maxFPS: 30)),
-        ("Balanced", RenderSettings(renderScale: 0.75, msaa: true, maxFPS: 60)),
-        ("Sharp", RenderSettings(renderScale: 1.0, msaa: true, maxFPS: 120)),
+        ("Battery saver", RenderSettings(renderScale: 0.5, msaa: false, maxFPS: 30, effects: 0)),
+        ("Balanced", RenderSettings(renderScale: 0.75, msaa: true, maxFPS: 60, effects: 1)),
+        ("Maximum", RenderSettings()),
     ]
 
-    static func load() -> RenderSettings {
-        if let d = UserDefaults.standard.data(forKey: "lazyroom.render"),
-           let s = try? JSONDecoder().decode(RenderSettings.self, from: d) { return s }
-        return RenderSettings()
+    /// Same picture quality (whatever else is set: mouse, focus, the FPS counter).
+    func looksLike(_ p: RenderSettings) -> Bool {
+        renderScale == p.renderScale && msaa == p.msaa && maxFPS == p.maxFPS && effects == p.effects
     }
 
+    func applying(_ p: RenderSettings) -> RenderSettings {
+        var s = self
+        s.renderScale = p.renderScale; s.msaa = p.msaa; s.maxFPS = p.maxFPS; s.effects = p.effects
+        return s
+    }
+
+    static func load() -> RenderSettings {
+        guard let d = UserDefaults.standard.data(forKey: "lazyroom.render"),
+              var s = try? JSONDecoder().decode(RenderSettings.self, from: d) else { return RenderSettings() }
+        if s.engine < currentEngine {
+            // Chosen for the old renderer, which left most of the Mac idle. Start on Maximum, once;
+            // whatever is picked after that stays.
+            s = s.applying(RenderSettings())
+            s.engine = currentEngine
+            s.save()
+        }
+        return s
+    }
+
+    /// Off for snapshots and tests, which try things out without changing anyone's settings.
+    static var persist = true
+
     func save() {
+        guard Self.persist else { return }
         if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "lazyroom.render") }
     }
 }
@@ -218,6 +261,7 @@ final class GameState: ObservableObject {
             cancelWalk()
             if !editMode { selectedItemID = nil; selectedPropID = nil }
             view?.updateMouseCapture()   // editing needs a visible cursor
+            if !editMode { view?.focus() }   // a text field in the edit panel may have had the keys
             touchRoom()
         }
     }
@@ -225,6 +269,8 @@ final class GameState: ObservableObject {
         didSet {
             // Nothing can be selected unless it could also be edited.
             if selectedItemID != nil && (!editMode || roomLock != .none) { selectedItemID = nil }
+            // One thing at a time, or Delete would remove the toy picked earlier instead of this.
+            if selectedItemID != nil, selectedPropID != nil { selectedPropID = nil }
             if oldValue != selectedItemID { touchRoom() }
         }
     }
@@ -237,13 +283,15 @@ final class GameState: ObservableObject {
     var lastPokeAlert: Double = -100
     @Published var chatFocusRequest = 0
     @Published var fps = 0
+    @Published var gpuNote = ""
+    var framesDrawn = 0
     /// First-person camera: you see through your avatar's eyes and don't see yourself.
     @Published var firstPerson = UserDefaults.standard.bool(forKey: "lazyroom.firstPerson") {
         didSet {
             guard oldValue != firstPerson else { return }
             if !firstPerson && mazeForcedFP {
                 firstPerson = true   // no peeking over the walls
-                note("Mazes are first person only. No peeking from above!")
+                note("First person only in here. No peeking from above!")
                 return
             }
             if !mazeForcedFP { UserDefaults.standard.set(firstPerson, forKey: "lazyroom.firstPerson") }
@@ -330,6 +378,24 @@ final class GameState: ObservableObject {
     var sprintBonusUntil: Double = 0
     let growl = GrowlSynth()
 
+    // Parkour.
+    var parkour: ParkourPlay?
+    @Published var parkourHUD = ParkourHUDState()
+    var clockOffset: Double = 0              // host's house clock minus ours
+
+    // Laser tag.
+    @Published var laserMatches: [UInt32: LaserMatchInfo] = [:]   // by room
+    @Published var dismissedLaser = Set<UInt32>()
+    @Published var laserPopup: LaserPopup?
+    var laserBeams: [LaserBeam] = []
+    var laserTrigger = false
+    var laserLastShot: Double = -10
+    var laserKick: Float = 0
+    var laserBoxCache: (key: Int, boxes: [Box])?
+
+    // Depth of field.
+    var focusDistance: Float = 5
+
     // Click-to-walk: a pathfound list of waypoints, plus what to do on arrival.
     var path: [SIMD2<Float>] = []
     /// When room settings last changed here; the host's moved furniture and toys follow a moment later.
@@ -369,6 +435,8 @@ final class GameState: ObservableObject {
     var aspect: Float = 1.5
     var eye = SIMD3<Float>(0, 5, 8)
     var viewProj = M4.identity
+    /// What turns a depth-buffer value back into meters, and the projection's x and y scale.
+    var projParams = SIMD4<Float>(0, 1, 1, 1)
     var camRight = SIMD3<Float>(1, 0, 0)
     var camUp = SIMD3<Float>(0, 1, 0)
     var camForward = SIMD3<Float>(0, 0, -1)
@@ -467,6 +535,7 @@ final class GameState: ObservableObject {
     func leave() { disconnect(reason: nil) }
 
     func disconnect(reason: String?) {
+        PowerClaim.release()
         // Edits from the last moment (a save is pending) would be lost with the rooms below.
         if saveScheduled && persistWorld && !rooms.isEmpty { WorldStore.save(rooms) }
         saveScheduled = false
@@ -493,6 +562,7 @@ final class GameState: ObservableObject {
         bursts.removeAll()
         mazeTimer = .idle
         resetFeatureState()
+        resetChallengeState()
         if mazeForcedFP {
             mazeForcedFP = false
             firstPerson = fpBeforeMaze
@@ -521,6 +591,7 @@ final class GameState: ObservableObject {
             rebuildAvatars()
             snapCamera()
             phase = .inRoom
+            PowerClaim.hold()
             addSystem("Welcome to \(house)! WASD or click to walk, drag to look around, V for first person, Return to chat.")
             roomEntered()
             saveWorldSoon()
@@ -528,19 +599,22 @@ final class GameState: ObservableObject {
             let old = rooms.first { $0.id == r.id }
             if let i = rooms.firstIndex(where: { $0.id == r.id }) { rooms[i] = r } else if rooms.count < kMaxRooms { rooms.append(r) } else { return }
             if r.id == currentRoomID {
-                if let old, r.isChallenge, old.maze?.seed != r.maze?.seed || old.arena?.seed != r.arena?.seed {
-                    // Someone generated a brand-new maze here: everyone starts over at the new start pad.
+                if let old, r.isChallenge, old.maze?.seed != r.maze?.seed || old.arena?.seed != r.arena?.seed || old.laser != r.laser || old.parkour != r.parkour {
+                    // Someone generated a brand-new layout in here: everyone starts over.
                     rebuildProps()
-                    roomEntered()
-                    if let me, let st = r.mazeStart {
-                        me.pos = SIMD3(st.x + Float.random(in: -0.25...0.25), 0, st.z + Float.random(in: -0.25...0.25))
-                        me.targetPos = me.pos
-                        me.yaw = st.angle
-                        me.targetYaw = st.angle
+                    if let me {
+                        let st = r.mazeStart
+                        let p = r.spawnPoint()
+                        let yaw = st?.angle ?? (r.parkour != nil ? .pi : me.yaw)
+                        me.emote = .none
+                        place(me, Pose(x: p.x, y: 0, z: p.y, yaw: yaw, flags: 0))
                         vertVel = 0
-                        snapCamera()
                     }
-                    addSystem(r.arena != nil ? "👹 A brand-new arena! Everyone's back on the start pad." : "🧩 A brand-new maze! Everyone's back on the start pad.")
+                    roomEntered()
+                    snapCamera()
+                    addSystem(r.parkour != nil ? "🏃 A new course! Level \(r.parkour!.level), \(ParkourInfo.levelName(r.parkour!.level).lowercased())."
+                              : r.laser != nil ? "🔫 A brand-new laser tag map!"
+                              : r.arena != nil ? "👹 A brand-new arena! Everyone's back on the start pad." : "🧩 A brand-new maze! Everyone's back on the start pad.")
                 }
                 if let sel = selectedItemID, !r.items.contains(where: { $0.id == sel }) { selectedItemID = nil }
                 for st in propStates.values where !r.props.contains(where: { $0.id == st.id }) { propStates[st.id] = nil }
@@ -572,6 +646,7 @@ final class GameState: ObservableObject {
         case .roomRemoved(let id):
             rooms.removeAll { $0.id == id }
             races[id] = nil
+            laserMatches[id] = nil
             if id == currentRoomID { roomVanished() }
             saveWorldSoon()
         case let .itemUpserted(rid, item):
@@ -591,7 +666,7 @@ final class GameState: ObservableObject {
             saveWorldSoon()
         case .peerUpserted(let p):
             let old = peers[p.id]
-            if old == nil && peers.count >= 64 { return }
+            if old == nil && peers.count >= 512 { return }
             peers[p.id] = p
             if p.id == myID {
                 profile = p.profile
@@ -608,7 +683,7 @@ final class GameState: ObservableObject {
                 }
                 return
             }
-            if old == nil { addSystem("\(p.profile.name) came online.") }
+            if old == nil, !p.isBot { addSystem("\(p.profile.name) came online.") }
             if p.roomID == currentRoomID {
                 if let a = avatars[p.id] {
                     a.profile = p.profile
@@ -622,7 +697,7 @@ final class GameState: ObservableObject {
             }
             wake()
         case .peerLeft(let id):
-            if let p = peers.removeValue(forKey: id) { addSystem("\(p.profile.name) went offline.") }
+            if let p = peers.removeValue(forKey: id), !p.isBot { addSystem("\(p.profile.name) went offline.") }
             avatars.removeValue(forKey: id)
             wake()
         case let .chat(from, roomID, text):
@@ -730,11 +805,17 @@ final class GameState: ObservableObject {
         raceFinishSent = false
         setTimer(.idle)
         roomEnteredFeatures()
-        if currentRoom?.isChallenge == true {
+        roomEnteredChallenges()
+        if currentRoom?.parkour != nil {
+            addSystem("🏃 Parkour! It never ends, and neither do you: run off the green pad and see how far you get. Double-tap W to sprint, Space to jump, hold Ctrl to slide under gates. Three lives, checkpoints every \(kParkourCheckpointEvery) platforms.")
+        }
+        if currentRoom?.firstPersonOnly == true {
             if !mazeForcedFP {
                 fpBeforeMaze = firstPerson
                 mazeForcedFP = true
-                addSystem(currentRoom?.arena != nil
+                addSystem(currentRoom?.laser != nil
+                    ? "🔫 Laser tag! Start a match, then click to fire. Head 20, body 10, arms and legs 5; whoever you hit can't shoot for 10 seconds. With teams, every base has a glowing core: 50 points, and three hits on one base win on the spot."
+                    : currentRoom?.arena != nil
                     ? "👹 A chase arena! Start a chase and everyone in it runs for their life. Double-tap W to sprint, jump the low orange walls, crouch through the green-lit gaps. Longest survivor wins."
                     : "🧩 A maze! It's first person only in here. Step off the green pad to start the clock, find the golden trophy. Glowing pads in dead ends are teleporters: some are shortcuts, some aren't.")
             }
@@ -747,6 +828,7 @@ final class GameState: ObservableObject {
 
     /// True while I'm lined up for a race that hasn't started yet (no moving!).
     var raceFrozen: Bool {
+        if laserFrozen { return true }
         guard let r = races[currentRoomID] else { return false }
         return r.race.phase == .countdown && r.race.participants.contains(myID)
     }
@@ -853,6 +935,11 @@ final class GameState: ObservableObject {
 
     func applyDrones(_ entries: [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) {
         let now = CACurrentMediaTime()
+        if drones.count > entries.count {
+            // Every frame lists all of them; a mass recall doesn't announce each one separately.
+            let alive = Set(entries.map(\.id))
+            drones = drones.filter { alive.contains($0.key) }
+        }
         for e in entries {
             if let d = drones[e.id] {
                 d.target = e.pos
@@ -1058,10 +1145,20 @@ final class GameState: ObservableObject {
     func standUp(_ a: AvatarState) {
         a.pos.y = 0
         a.emote = .none
-        // Step off the seat to the front, then out of anything solid (the seat itself).
+        // Step off the seat to the front, or whichever way is free: at a desk, the front is the desk.
         guard a.id == myID, let room = currentRoom else { return }
-        let front = SIMD2(a.pos.x, a.pos.z) + SIMD2(sin(a.yaw), cos(a.yaw)) * 0.6
-        let p = resolveCollisions(resolveCollisions(front, room), room)
+        let seat = SIMD2(a.pos.x, a.pos.z)
+        let f = SIMD2(sin(a.yaw), cos(a.yaw)), r = SIMD2(cos(a.yaw), -sin(a.yaw))
+        var spot: SIMD2<Float>?
+        for d in [f * 0.6, r * 0.75, r * -0.75, f * -0.75, f * 0.9, r * 1.1, r * -1.1, f * -1.1] {
+            let p = seat + d
+            if simd_distance(resolveCollisions(p, room), p) < 0.01 { spot = p; break }
+        }
+        if spot == nil {
+            let grid = NavGrid(room: room)
+            spot = grid.nearestFree(seat).map(grid.center)
+        }
+        let p = resolveCollisions(spot ?? seat, room)
         a.pos.x = p.x
         a.pos.z = p.y
         a.targetPos = a.pos
@@ -1100,7 +1197,7 @@ final class GameState: ObservableObject {
             zoomPush = delta < 0 ? zoomPush - delta : 0
             if zoomPush > 0.2 {
                 zoomPush = 0
-                if mazeForcedFP { note("Mazes are first person only. No peeking from above!") } else { firstPerson = false; camDist = 3.5 }
+                if mazeForcedFP { note("First person only in here. No peeking from above!") } else { firstPerson = false; camDist = 3.5 }
             }
         } else if camDist <= minDist + 0.001 && delta > 0 {
             zoomPush += delta
@@ -1127,7 +1224,8 @@ final class GameState: ObservableObject {
             }
             return
         }
-        if raceFrozen { return }
+        if raceFrozen || room.parkour != nil { return }
+        if laserPlaying { fireLaser(); return }
         if swat(o, d) { return }
         if petCat(o, d) { return }
         // Toys: grab if close, otherwise walk over and grab on arrival.
@@ -1224,14 +1322,14 @@ final class GameState: ObservableObject {
     /// Plans a route around furniture to `goal`. Returns false (and says why) if there's none.
     @discardableResult
     func startWalk(to goal: SIMD2<Float>) -> Bool {
-        guard let room = currentRoom, let me else { return false }
+        guard let room = currentRoom, let me, room.parkour == nil else { return false }
         let here = SIMD2(me.pos.x, me.pos.z)
         guard let route = navGrid(room).findPath(from: here, to: goal) else {
             note("Can't find a way there.")
             return false
         }
-        if room.arena != nil, racing {
-            note("No autopilot while something's chasing you. Run (WASD)!")
+        if room.arena != nil && racing || laserPlaying {
+            note("No autopilot in the middle of this. Run (WASD)!")
             return false
         }
         if room.maze != nil {
@@ -1368,6 +1466,7 @@ final class GameState: ObservableObject {
         keys.remove(code)
         keyTrust.remove(code)
         if code == Key.t { releaseThrow() }
+        if code == Key.t || code == Key.f { laserTrigger = false }
         if code == Key.space { poolChargeEnd() }
         if !keys.contains(Key.w) && !keys.contains(Key.up) { sprintLatched = false }
         wake()
@@ -1378,7 +1477,8 @@ final class GameState: ObservableObject {
     var hasAmbientEffects: Bool {
         if currentRoom?.items.contains(where: { $0.kind.spec.isEffect && $0.isOn }) == true { return true }
         if !drones.isEmpty { return true }
-        if featuresAnimating { return true }
+        if featuresAnimating || parkourAnimating { return true }
+        if let r = currentRoom, r.laser != nil, r.laserBases.count > 0 { return true }
         return propStates.values.contains { $0.kind == .sparkler && $0.on }
     }
 
@@ -1516,6 +1616,7 @@ final class GameState: ObservableObject {
         selectedItemID = item.id
         touchRoom()
         client?.send(.upsertItem(room: currentRoomID, item: item))
+        saveWorldSoon()
     }
 
     func deleteSelected() {
@@ -1579,10 +1680,12 @@ final class GameState: ObservableObject {
 
     enum RoomTemplate: String, CaseIterable, Identifiable {
         case empty = "Empty", living = "Living room", gaming = "Gaming den", kitchen = "Kitchen", maze = "Maze", arena = "Chase arena"
+        case parkour = "Endless parkour", laser = "Laser tag"
         var id: String { rawValue }
     }
 
-    func createRoom(name: String, template: RoomTemplate, mazeSize: MazeSize = .medium, arenaSize: ArenaSize = .medium) {
+    func createRoom(name: String, template: RoomTemplate, mazeSize: MazeSize = .medium, arenaSize: ArenaSize = .medium,
+                    parkour: ParkourInfo = ParkourInfo(seed: 0, level: 3, ramp: true), laser: LaserConfig = LaserConfig()) {
         guard rooms.count < kMaxRooms else { return }
         let n = name.limited(32).isEmpty ? template.rawValue : name.limited(32)
         let room: Room
@@ -1593,6 +1696,8 @@ final class GameState: ObservableObject {
         case .kitchen: room = .kitchen(name: n)
         case .maze: room = MazeGenerator.makeRoom(name: n, size: mazeSize)
         case .arena: room = ArenaGenerator.makeRoom(name: n, size: arenaSize)
+        case .parkour: room = .parkourRoom(name: n, info: ParkourInfo(seed: randomID(), level: parkour.level, ramp: parkour.ramp))
+        case .laser: room = LaserMapGenerator.makeRoom(name: n, info: LaserInfo(seed: randomID(), size: LaserMapGenerator.size(for: laser.sanitized()), teams: laser.sanitized().teams))
         }
         // Not added locally: the host confirms (and cleans up) every new room, so all Macs agree.
         client?.send(.createRoom(room))
@@ -1610,7 +1715,7 @@ final class GameState: ObservableObject {
     /// The room I'm in was resized or rearranged: don't stay outside the new walls or
     /// inside furniture, and drop a walk route that may now lead through walls.
     func roomShapeChanged() {
-        guard let room = currentRoom, let me else { return }
+        guard let room = currentRoom, let me, room.parkour == nil else { return }
         if path.contains(where: { abs($0.x) > room.width / 2 || abs($0.y) > room.depth / 2 }) { cancelWalk() }
         if me.emote == .sit {
             // Still on a seat that's inside the room? Stay seated; otherwise stand up where it is.
@@ -1649,7 +1754,7 @@ final class GameState: ObservableObject {
     }
 
     func occupants(of roomID: UInt32) -> [PeerInfo] {
-        peers.values.filter { $0.roomID == roomID }.sorted { $0.profile.name < $1.profile.name }
+        peers.values.filter { $0.roomID == roomID && !$0.isBot }.sorted { $0.profile.name < $1.profile.name }
     }
 
     // MARK: - Per-frame simulation
@@ -1687,6 +1792,7 @@ final class GameState: ObservableObject {
             proj = M4.perspective(fovY: 50 * .pi / 180, aspect: aspect, near: 0.1, far: 150)
         }
         viewProj = proj * view
+        projParams = SIMD4(proj.columns.2.z, proj.columns.3.z, proj.columns.0.x, proj.columns.1.y)
         camRight = SIMD3(view.columns.0.x, view.columns.1.x, view.columns.2.x)
         camUp = SIMD3(view.columns.0.y, view.columns.1.y, view.columns.2.y)
         camForward = -SIMD3(view.columns.0.z, view.columns.1.z, view.columns.2.z)
@@ -1737,7 +1843,7 @@ final class GameState: ObservableObject {
         if keys.contains(Key.a) || (!firstPerson && keys.contains(Key.left)) { input -= right }
         let frozen = raceFrozen
         // A panel on screen or a cue in hand: your feet stay put.
-        let pinned = panel != nil || poolAiming != nil
+        let pinned = panel != nil || poolAiming != nil || (laserFrozen && parkour == nil)
         if frozen || pinned {
             input = .zero
             if !path.isEmpty { cancelWalk() }
@@ -1779,11 +1885,17 @@ final class GameState: ObservableObject {
             }
         }
 
-        if let dir {
+        if let pk = parkour {
+            if updateParkour(pk, me, dir: dir, speed: speed, dt: dt, now: now) { active = true }
+        } else if let dir {
             if me.emote == .sit { standUp(me) }
             if me.emote != .none && me.emote != .jump { me.emote = .none }
+            // Small steps: at a sprint, one slow frame covers more than a maze wall is thick.
+            let from = SIMD2(me.pos.x, me.pos.z)
             let step = dir * speed * dt
-            let p = resolveCollisions(here + step, room, feet: me.pos.y, crouching: me.crouching)
+            let n = max(1, Int((simd_length(step) / 0.15).rounded(.up)))
+            var p = from
+            for _ in 0..<n { p = resolveCollisions(p + step / Float(n), room, feet: me.pos.y, crouching: me.crouching) }
             if !path.isEmpty {
                 // Watchdog: if we stop getting closer to the next waypoint (someone moved
                 // furniture into the way, a toy is in the way...), plan again; after a couple
@@ -1818,7 +1930,7 @@ final class GameState: ObservableObject {
         }
 
         // Shoved by a drone (not while lined up for a race: no free head starts).
-        if frozen { knock = .zero }
+        if frozen || parkour != nil { knock = .zero }
         if simd_length_squared(knock) > 1e-4 {
             if me.emote == .sit { standUp(me) }
             // Small steps, so a shove on a slow frame can't carry us through a thin maze wall.
@@ -1842,7 +1954,7 @@ final class GameState: ObservableObject {
             me.yaw = lerpAngle(me.yaw, me.targetYaw, 1 - exp(-dt * 14))
             active = true
         }
-        if updateVertical(me, room: room, dt: dt, now: now) { active = true }
+        if parkour == nil, updateVertical(me, room: room, dt: dt, now: now) { active = true }
         if updateStanceVisuals(dt: dt) { active = true }
         me.targetPos = me.pos
         let at = SIMD2(me.pos.x, me.pos.z)
@@ -1924,9 +2036,9 @@ final class GameState: ObservableObject {
                 let dStart = simd_distance(SIMD2(st.x, st.z), at)
                 switch mazeTimer {
                 case .idle, .finished:
-                    if dStart < 0.6 { setTimer(.armed) }
+                    if dStart < 0.6, !editMode { setTimer(.armed) }   // decorating isn't running
                 case .armed:
-                    if dStart > 0.7 { setTimer(.running(start: now)) }
+                    if editMode { setTimer(.idle) } else if dStart > 0.7 { setTimer(.running(start: now)) }
                 case .running(let t0):
                     if atGoal {
                         let secs = now - t0
@@ -1942,6 +2054,7 @@ final class GameState: ObservableObject {
         }
 
         if updateFeatures(room: room, me: me, at: at, dt: dt, now: now) { active = true }
+        if updateLaser(dt: dt, now: now) { active = true }
 
         // Emotes.
         for a in avatars.values {
@@ -1967,14 +2080,21 @@ final class GameState: ObservableObject {
 
         // Drones glide toward the host's positions, facing (and leaning) where they fly.
         let kd = 1 - exp(-dt * 18)
-        for d in Array(drones.values) {
-            if now - d.lastSeen > 0.6 { drones[d.id] = nil; continue }
-            let step = (d.target - d.pos) * kd
-            d.pos += step
-            let h = SIMD2(step.x, step.z)
-            let hs = simd_length(h) / max(dt, 1e-4)
-            if hs > 0.05 { d.yaw = lerpAngle(d.yaw, atan2(h.x, h.y), 1 - exp(-dt * 8)) }
-            d.tilt += (min(hs * 0.07, 0.4) - d.tilt) * (1 - exp(-dt * 6))
+        if !drones.isEmpty {
+            // Each drone only touches itself, so thousands of them can be spread over the cores.
+            let swarm = Array(drones.values)
+            Par.chunks(swarm.count, grain: 400) { _, range in
+                for i in range {
+                    let d = swarm[i]
+                    let step = (d.target - d.pos) * kd
+                    d.pos += step
+                    let h = SIMD2(step.x, step.z)
+                    let hs = simd_length(h) / max(dt, 1e-4)
+                    if hs > 0.05 { d.yaw = lerpAngle(d.yaw, atan2(h.x, h.y), 1 - exp(-dt * 8)) }
+                    d.tilt += (min(hs * 0.07, 0.4) - d.tilt) * (1 - exp(-dt * 6))
+                }
+            }
+            for d in swarm where now - d.lastSeen > 0.6 { drones[d.id] = nil }
             active = true
         }
         bursts.removeAll { now - $0.start > 0.9 }
@@ -2018,6 +2138,7 @@ final class GameState: ObservableObject {
             camTarget = desired
         }
         updateCamera()
+        if updateFocus(dt: dt) { active = true }
 
         // Network: send our pose at most every 50 ms, and only when it changed.
         let pose = me.pose
@@ -2173,10 +2294,10 @@ extension GameState {
         guard let me else { v.append("no avatar for myself"); return v }
         if !fin3(me.pos) || !fin(me.yaw) { v.append("my position is not finite") }
         let r: Float = 0.27
-        if abs(me.pos.x) > room.width / 2 - r + 0.01 || abs(me.pos.z) > room.depth / 2 - r + 0.01 {
+        if room.parkour == nil, abs(me.pos.x) > room.width / 2 - r + 0.01 || abs(me.pos.z) > room.depth / 2 - r + 0.01 {
             v.append(String(format: "outside the room walls at (%.2f, %.2f) in %.1f×%.1f", me.pos.x, me.pos.z, room.width, room.depth))
         }
-        if me.pos.y < -0.01 || me.pos.y > 2 { v.append("floating/sunk: y=\(me.pos.y)") }
+        if room.parkour == nil, me.pos.y < -0.01 || me.pos.y > 2 { v.append("floating/sunk: y=\(me.pos.y)") }
         for x in [camYaw, camPitch, camDist, fpPitch] where !fin(x) { v.append("camera value not finite") }
         if camDist < 0.5 || camDist > 40 { v.append("camera distance out of range: \(camDist)") }
         if abs(fpPitch) > 1.6 { v.append("first-person pitch past straight up/down: \(fpPitch)") }
@@ -2211,9 +2332,10 @@ extension GameState {
         if !houseOptions.unlimitedDrones && drones.count > 64 { v.append("\(drones.count) drones tracked") }
         if bursts.count > 64 { v.append("\(bursts.count) bursts pending") }
         if chatLog.count > 200 { v.append("chat log grew to \(chatLog.count)") }
-        if room.isChallenge && !firstPerson { v.append("third person inside a challenge room") }
+        if room.firstPersonOnly && !firstPerson { v.append("third person inside a first-person-only room") }
         v += featureViolations(room: room, me: me)
-        if !room.isChallenge && mazeForcedFP { v.append("still forced into first person outside a maze") }
+        v += challengeViolations(room: room, me: me)
+        if !room.firstPersonOnly && mazeForcedFP { v.append("still forced into first person outside a maze") }
         if !room.hasCourse, mazeTimer != .idle { v.append("maze timer active with no start pad + trophy in the room") }
         if let t = teleportLock, !room.items.contains(where: { $0.id == t }) { v.append("teleport lock on a pad that's gone") }
         if me.emote == .sit && me.walking { v.append("walking while sitting") }
@@ -2244,7 +2366,7 @@ extension GameState {
         rooms.sorted { $0.id < $1.id }.map { r in
             let items = r.items.sorted { $0.id < $1.id }.map { "\($0.id):\($0.kind.rawValue):\(Int(($0.x * 100).rounded())),\(Int(($0.z * 100).rounded())):\($0.rot):\($0.isOn)" }
             let props = r.props.sorted { $0.id < $1.id }.map { "\($0.id):\($0.kind.rawValue):h\($0.holder):\($0.on)" }
-            return "\(r.id) \(r.name) \(r.width)x\(r.depth) maze=\(r.maze?.seed ?? 0) rec=\(r.records.count) [\(items.joined(separator: " "))] {\(props.joined(separator: " "))}"
+            return "\(r.id) \(r.name) \(r.width)x\(r.depth) maze=\(r.maze?.seed ?? r.laser?.seed ?? r.parkour?.seed ?? 0) rec=\(r.records.count) [\(items.joined(separator: " "))] {\(props.joined(separator: " "))}"
         }
     }
 

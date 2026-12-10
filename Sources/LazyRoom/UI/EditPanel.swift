@@ -6,6 +6,13 @@ struct EditPanel: View {
     @Binding var showNewRoom: Bool
     @ViewState private var confirmDelete = false
     @ViewState private var roomName = ""
+    @FocusState private var naming: Bool
+
+    /// Return, clicking elsewhere and closing the panel all count as "done typing".
+    private func commitName(_ id: UInt32? = nil) {
+        guard let room = game.currentRoom, id == nil || id == room.id, !roomName.limited(32).isEmpty, roomName.limited(32) != room.name else { return }
+        game.updateRoomSettings { $0.name = roomName }
+    }
 
     private func catalog(_ title: String, _ kinds: [FurnitureKind]) -> some View {
         GroupBox(title) {
@@ -66,8 +73,8 @@ struct EditPanel: View {
                     }
                 }
 
-                catalog("Add furniture", FurnitureKind.allCases.filter { !$0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece })
-                catalog("Add effects", FurnitureKind.allCases.filter { $0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece })
+                catalog("Add furniture", FurnitureKind.allCases.filter { !$0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece && !$0.isLaserPiece })
+                catalog("Add effects", FurnitureKind.allCases.filter { $0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece && !$0.isLaserPiece })
                 catalog("Maze pieces", FurnitureKind.allCases.filter { $0.isMazePiece })
                 catalog("Obstacle pieces", FurnitureKind.allCases.filter { $0.isArenaPiece })
                 Text("A start pad plus a trophy turns any room into a timed course. Teleporters link to the other pad of the same color.")
@@ -100,7 +107,10 @@ struct EditPanel: View {
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("Name", text: $roomName)
                                 .textFieldStyle(.roundedBorder)
-                                .onSubmit { game.updateRoomSettings { $0.name = roomName } }
+                                .focused($naming)
+                                .onSubmit { commitName() }
+                                .onChange(of: naming) { if !naming { commitName() } }
+                                .onDisappear { commitName(room.id) }
                             if !room.isChallenge {
                                 Stepper(value: Binding(get: { Double(room.width) }, set: { v in game.updateRoomSettings { $0.width = Float(v) } }),
                                         in: Double(kRoomSizeRange.lowerBound)...Double(kRoomSizeRange.upperBound), step: 0.5) {
@@ -111,14 +121,19 @@ struct EditPanel: View {
                                     Text("Depth \(room.depth, specifier: "%.1f") m")
                                 }
                             } else {
-                                Text(room.arena != nil ? "Arenas keep their size. Use New arena in the arena panel for a different one." : "Maze rooms keep their size. Use New maze in the maze panel for a different one.")
+                                Text(room.arena != nil ? "Arenas keep their size. Use New arena in the arena panel for a different one."
+                                     : room.laser != nil ? "Laser tag maps keep their size. Use New map in the laser tag panel for a different one."
+                                     : room.parkour != nil ? "The course goes on forever, so there's no size to change."
+                                     : "Maze rooms keep their size. Use New maze in the maze panel for a different one.")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            if room.parkour == nil {
                             ColorPicker("Walls", selection: Binding(get: { room.wallColor.color },
                                                                     set: { c in game.updateRoomSettings { $0.wallColor = RGB(c) } }), supportsOpacity: false)
                             ColorPicker("Floor", selection: Binding(get: { room.floorColor.color },
                                                                     set: { c in game.updateRoomSettings { $0.floorColor = RGB(c) } }), supportsOpacity: false)
+                            }
                             HStack {
                                 Button { showNewRoom = true } label: { Label("New room", systemImage: "plus") }
                                 Spacer()
@@ -130,6 +145,7 @@ struct EditPanel: View {
                     }
                     .onAppear { roomName = room.name }
                     .onChange(of: game.currentRoomID) { roomName = game.currentRoom?.name ?? "" }
+                    .onChange(of: room.name) { if !naming { roomName = room.name } }
                 }
 
                 // No Return shortcut here: Return opens chat in the room (and confirms text fields).
@@ -152,6 +168,8 @@ struct NewRoomSheet: View {
     @ViewState private var template = GameState.RoomTemplate.empty
     @ViewState private var mazeSize = MazeSize.medium
     @ViewState private var arenaSize = ArenaSize.medium
+    @ViewState private var level = 3
+    @ViewState private var ramp = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -178,10 +196,26 @@ struct NewRoomSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if template == .parkour {
+                HStack {
+                    Slider(value: Binding(get: { Double(level) }, set: { level = Int($0.rounded()) }), in: 1...10, step: 1) { Text("Difficulty") }
+                    Text("\(level) · \(ParkourInfo.levelName(level))").font(.callout).frame(width: 120, alignment: .leading)
+                }
+                Toggle("Gets harder the farther you go", isOn: $ramp)
+                Text("A course in the sky that never ends: jumps, beams, hurdles, crawl gates, moving platforms, bouncers and tiles that crumble. Three lives, a checkpoint every \(kParkourCheckpointEvery) platforms. Everyone gets the same course, and you can change the difficulty any time.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if template == .laser {
+                Text("2 to 4 teams, or everyone for themselves, up to \(kLaserMaxPlayers) players with CPU players filling in. Chase-arena cover, with blocks of tight maze in between. You pick the teams when you start a match.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Create & go there") { game.createRoom(name: name, template: template, mazeSize: mazeSize, arenaSize: arenaSize); dismiss() }
+                Button("Create & go there") { game.createRoom(name: name, template: template, mazeSize: mazeSize, arenaSize: arenaSize,
+                                                                      parkour: ParkourInfo(seed: 0, level: level, ramp: ramp), laser: GameState.savedLaserConfig()); dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -205,29 +239,61 @@ struct SettingsSheet: View {
             Text("Settings").font(.title2.bold())
             HStack {
                 ForEach(RenderSettings.presets, id: \.0) { name, preset in
-                    Button(name) {
-                        var s = preset
-                        s.showFPS = game.settings.showFPS
-                        s.mouseSensitivity = game.settings.mouseSensitivity
-                        s.invertY = game.settings.invertY
-                        game.settings = s
+                    Button { game.settings = game.settings.applying(preset) } label: {
+                        Label(name, systemImage: game.settings.looksLike(preset) ? "checkmark.circle.fill" : "circle")
                     }
                 }
             }
             Form {
-                Picker("Resolution", selection: $game.settings.renderScale) {
-                    Text("50% (fastest)").tag(Float(0.5))
-                    Text("75%").tag(Float(0.75))
-                    Text("100% (native Retina)").tag(Float(1.0))
+                Section("Graphics") {
+                    Picker("Light and shadow", selection: $game.settings.effects) {
+                        Text("Off (flat, coolest)").tag(0)
+                        Text("Standard (sun shadows, glow)").tag(1)
+                        Text("Ultra (lamps, finer shadows, more sparks)").tag(2)
+                    }
+                    Picker("Resolution", selection: $game.settings.renderScale) {
+                        Text("Automatic (as sharp as this Mac can manage)").tag(Float(0))
+                        Text("50%").tag(Float(0.5))
+                        Text("75%").tag(Float(0.75))
+                        Text("100% (native Retina)").tag(Float(1.0))
+                        Text("150%").tag(Float(1.5))
+                        Text("200% (4× the pixels)").tag(Float(2))
+                    }
+                    Toggle("Smooth edges (4× MSAA, nearly free on Apple GPUs)", isOn: $game.settings.msaa)
+                    Picker("Frame rate", selection: $game.settings.maxFPS) {
+                        Text(screenHz.map { "As fast as the display (\($0))" } ?? "As fast as the display").tag(0)
+                        Text("30").tag(30)
+                        Text("60").tag(60)
+                        Text("120").tag(120)
+                    }
+                    if let hz = screenHz, hz < game.settings.maxFPS {
+                        Text("This display refreshes \(hz) times a second, so it can't show more than \(hz) fps.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                Toggle("Smooth edges (4× MSAA, nearly free on Apple GPUs)", isOn: $game.settings.msaa)
-                Picker("Frame rate cap", selection: $game.settings.maxFPS) {
-                    Text("30").tag(30)
-                    Text("60").tag(60)
-                    Text("120 (ProMotion)").tag(120)
-                }
-                if let hz = screenHz, hz < game.settings.maxFPS {
-                    Text("This display refreshes \(hz) times a second, so it can't show more than \(hz) fps. On a 120 Hz screen (MacBook Pro, many external monitors) this cap applies.")
+                Section("Depth of field") {
+                    LabeledContent("Blur") {
+                        HStack {
+                            Slider(value: $game.settings.dofAmount, in: 0...1)
+                            Text(game.settings.dofAmount < 0.005 ? "Off" : "\(Int((game.settings.dofAmount * 100).rounded()))%")
+                                .monospacedDigit().frame(width: 42, alignment: .trailing)
+                        }
+                    }
+                    Picker("Focus", selection: $game.settings.dofAuto) {
+                        Text("Automatic").tag(true)
+                        Text("Fixed distance").tag(false)
+                    }
+                    .disabled(game.settings.dofAmount < 0.005)
+                    if !game.settings.dofAuto {
+                        LabeledContent("Distance") {
+                            HStack {
+                                Slider(value: $game.settings.dofDistance, in: 1...30)
+                                Text(String(format: "%.1f m", game.settings.dofDistance)).monospacedDigit().frame(width: 52, alignment: .trailing)
+                            }
+                        }
+                        .disabled(game.settings.dofAmount < 0.005)
+                    }
+                    Text("Blurs what's nearer or farther than the focus. Automatic focuses on whatever the crosshair is on, or on you in third person. Name tags always stay sharp.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -253,7 +319,8 @@ struct SettingsSheet: View {
                 }
             }
             .formStyle(.grouped)
-            Text("LazyRoom draws only while something moves. When nobody is moving, it does no GPU work at all, so the frame counter reads 0.")
+            .frame(height: 500)      // scrolls: there's more here than fits a small laptop
+            Text("Maximum uses everything this Mac has while something moves, and the battery to match. When nothing moves, LazyRoom still does no GPU work at all and the frame counter reads 0.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -262,6 +329,6 @@ struct SettingsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 520)
     }
 }

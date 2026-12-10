@@ -6,7 +6,7 @@ let kCatScale: Float = 1.5
 /// Things drawn every frame that aren't avatars or toys: pool balls, pots on stoves, cats.
 enum FeatureRender {
     static func append(_ game: GameState, now: Double, into b: inout InstanceBuckets,
-                       shadows: inout [SIMD4<Float>], emitters: inout EmitterBuckets) {
+                       shadows: inout [Blob], emitters: inout EmitterBuckets) {
         guard let room = game.currentRoom else { return }
         for table in game.poolTables(room) { appendTable(table, game: game, now: now, into: &b, shadows: &shadows) }
         for item in room.items where item.kind == .stove {
@@ -15,13 +15,13 @@ enum FeatureRender {
         for cat in game.cats.values {
             guard let a = game.avatars[cat.owner], let prof = a.profile.cat else { continue }
             appendCat(cat, prof, now: now, into: &b)
-            shadows.append(SIMD4(cat.pos.x, cat.pos.z, 0.26 * prof.size * kCatScale, cat.mode == .lap ? 0 : 0.3))
+            shadows.append(Blob(cat.pos.x, cat.pos.z, 0.26 * prof.size * kCatScale, cat.mode == .lap ? 0 : 0.3))
         }
     }
 
     private static let idleRack: [PoolBall] = PoolGame(item: 0, seed: 8).info.balls
 
-    static func appendTable(_ table: RoomItem, game: GameState, now: Double, into b: inout InstanceBuckets, shadows: inout [SIMD4<Float>]) {
+    static func appendTable(_ table: RoomItem, game: GameState, now: Double, into b: inout InstanceBuckets, shadows: inout [Blob]) {
         let w = game.poolWorld(table)
         let d = PoolTable.ballRadius * 2
         func ball(_ id: Int, _ lp: SIMD3<Float>) {
@@ -38,7 +38,7 @@ enum FeatureRender {
                 ball(s.id, s.pos)
                 if s.escaped {
                     let p = w.world(s.pos)
-                    shadows.append(SIMD4(p.x, p.z, 0.08, 0.3))
+                    shadows.append(Blob(p.x, p.z, 0.08, 0.3))
                 }
             }
         } else {

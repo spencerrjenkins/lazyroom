@@ -179,23 +179,16 @@ enum PropRender {
         }
     }
 
-    /// A drone from the drone launcher: a little quadcopter with a glowing eye.
-    static func appendDrone(pos: SIMD3<Float>, yaw: Float, tilt: Float, color: RGB, now: Double, id: UInt32, into b: inout InstanceBuckets) {
-        let m = T(pos) * .rotationY(yaw) * .rotationX(tilt)
-        let c = color.v3
-        let dark = SIMD3<Float>(0.16, 0.16, 0.18)
-        b.add(.sphere, m * S(0.3, 0.11, 0.3), c)
-        b.add(.sphere, m * T(0, 0.045, 0) * S(0.17, 0.1, 0.17), color.scaled(1.3).v3)
-        b.add(.sphere, m * T(0, 0.0, 0.14) * S(0.075), [1, 0.22, 0.16], glow: 1)
-        b.add(.cube, m * .rotationY(.pi / 4) * S(0.62, 0.03, 0.05), dark)
-        b.add(.cube, m * .rotationY(-.pi / 4) * S(0.62, 0.03, 0.05), dark)
-        let spin = Float((now * 47).truncatingRemainder(dividingBy: 2 * .pi * 100))
-        for k in 0..<4 {
-            let a = Float.pi / 4 + Float(k) * .pi / 2
-            let hub = T(sin(a) * 0.29, 0.03, cos(a) * 0.29)
-            b.add(.cylinder, m * hub * S(0.04, 0.05, 0.04), dark)
-            b.add(.cube, m * hub * T(0, 0.03, 0) * .rotationY(spin + Float(k) + Float(id % 7)) * S(0.24, 0.008, 0.035), [0.85, 0.87, 0.9])
-        }
+    /// A laser tag blaster: obviously a toy, obviously pointed at you. (+z is forward.)
+    static func appendBlaster(at m: M4, color: RGB, on: Bool, into b: inout InstanceBuckets) {
+        let shell = RGB(hex: 0xE9ECF2).v3, dark = RGB(hex: 0x2A2D38).v3
+        let light = on ? color.v3 : SIMD3<Float>(0.22, 0.22, 0.24), glow: Float = on ? 1 : 0
+        b.add(.cube, m * S(0.09, 0.12, 0.34), shell)
+        b.add(.cube, m * T(0, 0.045, 0.02) * S(0.095, 0.02, 0.28), light, glow: glow)
+        b.add(.sphere, m * T(0, 0.02, -0.17) * S(0.13), dark)
+        b.add(.cylinder, m * T(0, 0.01, 0.22) * .rotationX(.pi / 2) * S(0.05, 0.14, 0.05), dark)
+        b.add(.sphere, m * T(0, 0.01, 0.3) * S(0.07), light, glow: glow)
+        b.add(.cube, m * T(0, -0.12, -0.08) * .rotationX(-0.3) * S(0.06, 0.16, 0.08), dark)
     }
 
     /// A toy lying around or flying: orientation comes from the client-side `PropState`.

@@ -81,6 +81,17 @@ enum ClientMsg: Codable {
     case catAction(owner: UInt32, action: String)
     // Chase arenas
     case arenaPickup(room: UInt32, item: UInt32)
+    // Laser tag
+    case laserStart(UInt32, LaserConfig)         // room
+    case laserJoin(UInt32, team: Int?)
+    case laserLeave(UInt32)
+    case laserGo(UInt32)                         // don't wait out the lobby
+    case laserFire(UInt32, origin: SIMD3<Float>, dir: SIMD3<Float>)
+    case laserNewMap(UInt32)
+    // Parkour
+    case parkourStart(UInt32)
+    case parkourEnd(UInt32, meters: Float)
+    case regenParkour(UInt32, ParkourInfo)
 }
 
 enum ServerMsg: Codable {
@@ -123,6 +134,12 @@ enum ServerMsg: Codable {
     // Chase arenas
     case arenaCaught(room: UInt32, player: UInt32, face: Int)
     case arenaPickups(room: UInt32, consumed: [UInt32], by: UInt32)
+    // Laser tag
+    case laserMatch(room: UInt32, match: LaserMatch?)
+    case laserShot(room: UInt32, shot: LaserShot)
+    case laserSpawn(room: UInt32, pose: Pose)      // where you start
+    // Parkour: moving platforms are where this clock says, on every Mac
+    case houseClock(Double)
 }
 
 enum Wire {
@@ -130,13 +147,16 @@ enum Wire {
         Packet(kind: kind, payload: payload)
     }
 
+    /// Encoding happens on whichever connection's queue gets there first, not here.
     static func json<T: Encodable>(_ msg: T) -> Packet? {
-        do {
-            return frame(.json, try JSONEncoder().encode(msg))
-        } catch {
-            // Only possible with a non-finite number somewhere: a bug worth hearing about.
-            FileHandle.standardError.write(Data("LazyRoom: couldn't encode \(String(describing: msg).prefix(120)): \(error)\n".utf8))
-            return nil
+        Packet(kind: .json) {
+            do {
+                return try JSONEncoder().encode(msg)
+            } catch {
+                // Only possible with a non-finite number somewhere: a bug worth hearing about.
+                FileHandle.standardError.write(Data("LazyRoom: couldn't encode \(String(describing: msg).prefix(120)): \(error)\n".utf8))
+                return nil
+            }
         }
     }
 
@@ -224,17 +244,32 @@ enum Wire {
     // MARK: Drones
 
     static func dronesFrame(_ entries: [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) -> Packet {
-        var d = Data(capacity: 2 + entries.count * 20)
-        let n = UInt16(min(entries.count, Int(UInt16.max)))
-        d.append(UInt8(n & 0xFF)); d.append(UInt8(n >> 8))
-        for e in entries.prefix(Int(n)) {
-            for v in [e.id, e.owner] {
-                var le = v.littleEndian
-                withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        Packet(kind: .drones) { dronesPayload(entries.count) { let e = entries[$0]; return (e.id, e.owner, e.pos) } }
+    }
+
+    static func dronesFrame(_ swarm: [SimDrone]) -> Packet {
+        Packet(kind: .drones) { dronesPayload(swarm.count) { (swarm[$0].id, swarm[$0].owner, swarm[$0].pos) } }
+    }
+
+    /// Tens of thousands of drones 30 times a second are a lot of bytes: written straight into
+    /// place, by several cores when there are many.
+    static func dronesPayload(_ count: Int, _ entry: (Int) -> (UInt32, UInt32, SIMD3<Float>)) -> Data {
+        let n = min(count, Int(UInt16.max))
+        var d = Data(count: 2 + n * 20)
+        d.withUnsafeMutableBytes { raw in
+            raw[0] = UInt8(n & 0xFF); raw[1] = UInt8(n >> 8)
+            let base = UnsafeSendableBox(raw.baseAddress! + 2)
+            Par.chunks(n, grain: 4000) { _, range in
+                for i in range {
+                    let (id, owner, p) = entry(i)
+                    let o = base.value + i * 20
+                    func put(_ v: UInt32, _ at: Int) { withUnsafeBytes(of: v.littleEndian) { (o + at).copyMemory(from: $0.baseAddress!, byteCount: 4) } }
+                    put(id, 0); put(owner, 4)
+                    put(p.x.bitPattern, 8); put(p.y.bitPattern, 12); put(p.z.bitPattern, 16)
+                }
             }
-            appendF(e.pos.x, &d); appendF(e.pos.y, &d); appendF(e.pos.z, &d)
         }
-        return frame(.drones, d)
+        return d
     }
 
     static func readDrones(_ d: Data) -> [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)] {
@@ -314,6 +349,7 @@ enum Wire {
         tcp.keepaliveInterval = 3
         tcp.keepaliveCount = 3
         tcp.connectionTimeout = 6
+        tcp.connectionDropTime = 15        // unanswered data: keepalives alone don't catch this case
         let p = NWParameters(tls: nil, tcp: tcp)
         p.includePeerToPeer = false
         p.serviceClass = .responsiveData
@@ -322,16 +358,32 @@ enum Wire {
     }
 }
 
-/// One message ready to send: its kind and payload. Each connection encrypts it with its own keys.
-struct Packet {
+/// One message to send: its kind and payload. Each connection encrypts it with its own keys.
+/// The payload is made once, by the first connection that needs it, on that connection's queue:
+/// the host's own queue only ever hands messages over, and several get encoded at the same time.
+final class Packet: @unchecked Sendable {
     let kind: FrameKind
-    let payload: Data
+    private var make: (() -> Data?)?
+    private var made: Data?
+    private let lock = NSLock()
+
+    init(kind: FrameKind, payload: Data) { self.kind = kind; made = payload }
+    init(kind: FrameKind, _ make: @escaping () -> Data?) { self.kind = kind; self.make = make }
+
+    var payload: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let m = make { made = m(); make = nil }
+        return made
+    }
 }
 
 /// Length-prefixed framing over an NWConnection, with the authenticated key exchange
 /// (see Crypto.swift) in front. Until the exchange succeeds, only tiny handshake frames
 /// are accepted; afterwards every frame must decrypt and authenticate, or the
-/// connection is dropped. All callbacks run on `queue`.
+/// connection is dropped. All callbacks run on `queue`; everything in here does. The host gives
+/// every connection a queue of its own, so twenty people's encryption, framing and decoding use
+/// twenty queues' worth of cores instead of taking turns on one.
 ///
 ///   wire frame = u32 length (big-endian) | u8 type | body
 ///   type 0x20 handshake, 0x21 reject (cleartext, before keys exist)
@@ -583,12 +635,18 @@ final class FramedConnection {
         if queuedBytes > maxQueued { close("The other side stopped reading.") }
     }
 
-    /// Encrypts and sends a message. Must be called on `queue`. Ignored before the handshake completes.
+    /// Encrypts and sends a message, from any thread; messages go out in the order of the calls.
+    /// Ignored before the handshake completes.
     func send(_ p: Packet) {
-        guard !closed, authenticated, var ch = channel else { return }
-        var plain = Data(capacity: p.payload.count + 1)
+        queue.async { self.sendNow(p) }
+    }
+
+    /// The same, when already on `queue`.
+    func sendNow(_ p: Packet) {
+        guard !closed, authenticated, var ch = channel, let payload = p.payload else { return }
+        var plain = Data(capacity: payload.count + 1)
         plain.append(p.kind.rawValue)
-        plain.append(p.payload)
+        plain.append(payload)
         guard let sealed = ch.seal(plain) else { close("encryption failed"); return }
         channel = ch
         sendRaw(Self.typeSealed, sealed)
@@ -605,10 +663,16 @@ final class FramedConnection {
         cb?(reason)
     }
 
+    /// Must be called on `queue`.
     func close(_ reason: String?) {
         guard !closed else { return }
         closeQuietly(reason)
         connection.cancel()
+    }
+
+    /// From any thread. Messages already handed to `send` go first.
+    func closeSoon(_ reason: String?) {
+        queue.async { self.close(reason) }
     }
 }
 
@@ -633,14 +697,14 @@ extension ServerMsg {
             return r
         }
         func peer(_ p: PeerInfo) -> PeerInfo {
-            PeerInfo(id: p.id, profile: p.profile.sanitized(), roomID: p.roomID, pose: p.pose.sanitized())
+            PeerInfo(id: p.id, profile: p.profile.sanitized(), roomID: p.roomID, pose: p.pose.sanitized(), bot: p.bot)
         }
         switch self {
         case let .welcome(id, house, rooms, peers):
             var seen = Set<UInt32>()
             let rs = rooms.filter { seen.insert($0.id).inserted }.prefix(kMaxRooms).map { $0.sanitized(keepHolders: true) }
             seen.removeAll()
-            let ps = peers.filter { seen.insert($0.id).inserted }.prefix(64).map(peer)
+            let ps = peers.filter { seen.insert($0.id).inserted }.prefix(512).map(peer)
             return .welcome(yourID: id, house: house.limited(40), rooms: Array(rs), peers: Array(ps))
         case .roomUpserted(let r):
             return .roomUpserted(r.sanitized(keepHolders: true))
@@ -663,7 +727,7 @@ extension ServerMsg {
             return .mazeRace(room: room, race: r.map(race))
         case let .mazeRecords(room, records):
             let rs = records.filter { $0.seconds.isFinite && $0.seconds > 0 }.prefix(kMaxRecords).map {
-                MazeRecord(name: $0.name.limited(24), seconds: min($0.seconds, 86_400), race: $0.race)
+                MazeRecord(name: $0.name.limited(24), seconds: min($0.seconds, 100_000), race: $0.race)
             }
             return .mazeRecords(room: room, records: Array(rs))
         case let .droneBump(room, target, from, dir):
@@ -702,6 +766,19 @@ extension ServerMsg {
             return .arenaCaught(room: room, player: player, face: min(max(face, 0), kLurkerFaces - 1))
         case let .arenaPickups(room, consumed, by):
             return .arenaPickups(room: room, consumed: Array(consumed.prefix(64)), by: by)
+        case let .laserMatch(room, match):
+            return .laserMatch(room: room, match: match?.sanitized())
+        case let .laserShot(room, s):
+            guard [s.from, s.to].allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return nil }
+            var s = s
+            s.from = simd_clamp(s.from, SIMD3(repeating: -60), SIMD3(repeating: 60))
+            s.to = simd_clamp(s.to, SIMD3(repeating: -60), SIMD3(repeating: 60))
+            s.points = min(max(s.points, 0), 1000)
+            return .laserShot(room: room, shot: s)
+        case let .laserSpawn(room, pose):
+            return .laserSpawn(room: room, pose: pose.sanitized())
+        case .houseClock(let t):
+            return .houseClock(t.clamped(0, 1e9))
         case .roomRemoved, .itemRemoved, .peerLeft, .poked, .propRemoved, .droneRemoved, .houseOptions,
              .arcadeTableGone, .arcadeInvite, .poolGone, .propSplat:
             return self

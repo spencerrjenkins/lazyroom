@@ -113,14 +113,40 @@ can eat (F) or throw at someone (T). Older saved kitchens get a stove added next
 ### Chase arenas
 
 *New room → Chase arena*, then **Start a chase**. Original, flat-faced lurkers hunt everyone who joined, get
-faster over time, and more turn up every 30 s. Sprinting runs on stamina here; energy drinks refill it. Low
+faster over time, and more turn up every 30 s. Sprinting runs on stamina here; energy drinks refill it,
+and each one grows back 20 s after someone drinks it. Low
 walls stop lurkers but not a jumping player, and crawl gaps stop them but not a crouching one. If you're caught
 you become a ghost and watch. The longest survival wins and goes on the room's records. Arenas are
 first person, and lurkers are the host's: everyone sees the same ones.
 
+### Laser tag
+
+*New room → Laser tag*, then pick the sides and start: the whole house gets an invitation.
+
+- **Players**: everyone for themselves (2 to 20), or 2, 3 or 4 teams of equal size. The most per team is whatever
+  keeps the total within 20: 10, 6 or 5. *Fill empty places with CPU players* is optional, with three skill levels.
+- **Shooting** (click, or **T**): head 20 points, body 10, arm or leg 5. Whoever is hit can't shoot for 10 seconds,
+  and hitting them again in that time scores nothing. Teammates can't be hit and don't block your beam. Walls do.
+- **Bases** (team games): hitting a rival base scores 50 and puts it out of action for 30 seconds.
+- **Winning**: the most points after 5 minutes, or, in a team game, the first team to hit the same rival base
+  three times. Best scores go on the room's list.
+- **Maps** are generated and symmetric, so every side is as good as the others. They mix chase-arena cover (low walls
+  to jump, gaps to crawl through, crates, tables, pillars) with dense blocks of maze. No base can be shot from another.
+
+The host decides every hit, from where everyone was when the shooter fired.
+
+### Parkour
+
+*New room → Parkour*. An endless course of platforms in the sky, always in the same direction. Walk off the start
+platform and the run begins: three lives, a checkpoint every 8 platforms, and a life back every 5th checkpoint.
+There are beams, stairs, hurdles to jump, gates to crouch under, platforms that move, bounce or fall apart.
+**Difficulty** goes from 1 to 10 (gap length, width and how many nasty platforms there are), and *Gets harder* as
+you go can be on or off. Either can be changed at any time, for everyone in the room; that makes a new course and
+clears the distances, since they wouldn't compare. Everyone in the room is on the same course at the same time.
+
 ### Editing locks
 
-Mazes and arenas can't have their furniture or toys changed at all: the host refuses, whoever asks and however.
+Mazes, arenas, laser tag maps and parkour courses can't have their furniture or toys changed at all: the host refuses, whoever asks and however.
 Only the room's name and colors can change, or a whole new layout be generated. While a race, chase or solo
 timed run is on, not even that: edit mode closes, and the room can't be resized, deleted or regenerated.
 A solo runner left idle keeps the course locked until they finish or leave.
@@ -137,38 +163,57 @@ Control is crouch, so a Control-arrow or Control-Space that macOS has bound (Mis
 goes to macOS: crouch with W/A/S/D, or free those shortcuts in System Settings. In play, Control-click no
 longer means right click (it still does in edit mode).
 
-## Why it's light on the GPU
+## Graphics settings
 
-- **Draw on demand.** The display loop runs only while something is moving
-  (an avatar, the camera, an animation). When nothing moves, it does no GPU work.
-  While you walk or turn the camera it runs at the frame-rate cap. When only
-  effects are moving (fog, fire, teleporter pads), it runs at a gentle 30 fps.
-- **Frame rate follows your screen.** Frames are timed by the display the window
-  is on, even after you drag the window to another screen. The cap in Settings
-  (30/60/120) is a maximum: a screen can't show more frames than it refreshes.
-  The MacBook Air's built-in display is 60 Hz, so it tops out at 60 fps. ProMotion
-  MacBook Pros and 120/144 Hz external monitors can reach 120 fps.
-  Measured on an M2 MacBook Air: 0% CPU idle, about 3–6% while someone walks
-  around (including hosting).
-- **About 10 draw calls a frame.** Everything is built from 6 primitive meshes
-  and drawn with one instanced call per mesh. Room geometry is uploaded once
-  and re-uploaded only when the room changes.
-- **Tile-memory MSAA and depth.** The anti-aliasing and depth buffers use
-  `.memoryless` storage, so they exist only in the GPU's on-chip tile memory
-  and cost no RAM bandwidth.
-- **Trivial pixel shaders.** Lighting is computed per vertex on flat-shaded
-  low-poly meshes, and the fragment shader only writes a color.
-- **Render scale.** Defaults to 75% of Retina pixels (Settings: 50/75/100%,
-  MSAA on/off, 30/60/120 fps cap). The *Battery saver* preset uses 50%, no
-  MSAA and 30 fps.
-- **GPU particles.** Every particle's position is computed on the GPU from time and a random seed.
-  The CPU sends 64 bytes per emitter and never updates individual particles. When only effects
-  are animating (nobody moving), the app draws at 30 fps instead of your cap. Measured: about 2–3% CPU with
-  fog, sparks and a campfire running.
-- **Network.** TCP with Nagle disabled. Movement is a 17-byte binary packet sent
-  at most 20×/s and only when it changes. The host merges updates into one
-  snapshot per room every 30 ms, and only while someone moves. JSON is used
-  only for rare events like chat and edits.
+*Settings* has three presets. **Maximum** is the default: it uses as much of the Mac as it can while something is
+moving, and as much battery. **Balanced** and **Battery saver** are there for when you'd rather not.
+
+- **Light and shadow**: off, standard (sun shadows, contact shadows, glow) or ultra (lamps light the room, finer
+  shadows, more sparks).
+- **Resolution**: *Automatic* measures every frame and draws as sharply as this GPU can keep up with, from half to
+  twice the display's own resolution. It also eases off when the Mac gets hot.
+- **Depth of field**: how strongly things nearer or farther than the focus blur, from off to very. The focus is
+  automatic (what the crosshair is on; you, in third person) or a fixed distance.
+- **Frame rate**: as fast as the display goes, or capped.
+
+## How it uses the Mac
+
+**All the CPU cores.** Work is cut into chunks that Grand Central Dispatch hands to whichever core is free, about
+three per core, so it spreads over any number of fast and slow cores by itself. If there's too little work to
+be worth waking a core, it runs on the spot. What runs in parallel:
+
+- on the host: each room's toys, drones, lurkers, laser tag CPU players and pool tables; decoding, encoding and
+  encrypting for every connection (each has its own queue); computer opponents, which search every first move at once
+- on every Mac: building the scene, moving drones, furniture geometry, and start-up shader compilation
+- drawing commands are prepared on their own thread, so waiting for the display never holds up the game
+
+**The GPU**, for more than drawing:
+
+- It decides what's visible: a compute pass tests every object against the camera and writes its own draw commands.
+- It builds drones (13 parts each) from one position, and every particle from time and a seed.
+- Swarms of 1500 or more drones are simulated on the GPU by the host. Below that the CPU cores are faster, because
+  asking the GPU takes about 0.2 ms however little there is to do.
+- Lighting per pixel with shadow maps and up to 16 lamps, ambient occlusion, glow and depth of field.
+
+**What isn't parallel**: the interface (SwiftUI only works on the main thread), your own walking and camera (there's
+only one of you, and it takes microseconds), and the order in which the host applies what people do.
+
+**Game Mode**: the app is marked as a game, so macOS gives it priority over background work when it's full screen.
+
+**Draw on demand** stays: when nothing moves, nothing is drawn, at any setting.
+
+Measured with `--bench` on an 8-core M2 (release build):
+
+| | one core | all cores | GPU |
+|---|---|---|---|
+| Host tick with 2 000 drones | 0.39 ms | 0.12 ms | 0.29 ms |
+| Host tick with 20 000 drones | 3.94 ms | 0.73 ms | 0.45 ms |
+| 20 laser tag CPU players thinking | 0.024 ms | 0.004 ms | |
+| A chess move | 1.6 ms | 0.4 ms | |
+
+**Network.** TCP with Nagle disabled. Movement is a 17-byte binary packet sent at most 20×/s and only when it
+changes. The host merges updates into one snapshot per room every 30 ms, and only while someone moves. JSON is used
+only for rarer events like chat, edits and laser beams.
 
 ## Security
 
@@ -213,7 +258,7 @@ everyone the new one. Also keep in mind:
 - The code is kept in the app's preferences, not the Keychain.
 - Host on your home network, not on café or hotel Wi-Fi.
 
-`--securitytest` runs 55 checks. It attacks a real host the way a stranger on the
+`--securitytest` runs 56 checks. It attacks a real host the way a stranger on the
 network would (wrong codes, garbage, giant length headers, old-protocol traffic,
 low-order keys, silent connections, chat/poke/profile floods, connection
 floods, code guessing), then fuzzes every parser with tens of thousands of
@@ -226,6 +271,8 @@ Sources/LazyRoom/
   Model/    data types: avatar profile, rooms, furniture catalog
   Net/      wire protocol + framing, host (server), client, Bonjour discovery, save file
   Render/   Metal renderer, shaders, procedural meshes, scene batching, text labels
+  Engine/   parallel jobs, the drone simulation on the CPU cores and on the GPU
+  Arcade/   the rules and computer opponents of the 14 games
   Game/     simulation (movement, collisions, camera, editing) and the Metal view
   UI/       SwiftUI screens
 ```
@@ -239,7 +286,8 @@ in-process network test incl. toys, drones and races), `--snapshot out.png [--fp
 whose first room is a maze), `LAZYROOM_BOT_RACE=1` with `--bot` (the bot starts a race),
 `--bot [host]` (a fake housemate that walks laps), `LAZYROOM_AUTOHOST=1` (host on launch),
 `LAZYROOM_WORLD=/path/rooms.json` (use a different rooms file), `LAZYROOM_DEBUG=1` (log frame-loop state),
-`--featuretest` (needs LAZYROOM_WORLD: chess perft and every game's rules and clicks, pool, jumping, stances, held keys, then two real clients playing each feature through a real host), `--securitytest` (attack and fuzz tests, see Security), `--uxtest [seed] [seconds]` (a real host plus three
+`--bench` (one core against all of them against the GPU, and drawing times), `--livetest` (opens the real window for half a minute and prints the frame rate in each mode),
+`--featuretest [--offline]` (needs LAZYROOM_WORLD: a robot that plays parkour courses, laser tag maps and real matches, GPU and parallel results against serial ones, chess perft and every game's rules and clicks, pool, jumping, stances, held keys, then two real clients playing each feature through a real host), `--securitytest` (attack and fuzz tests, see Security), `--uxtest [seed] [seconds]` (a real host plus three
 simulated housemates doing normal and bizarre things: key mashing, clicks everywhere, editing mid-race,
 leaving mid-throw, absurd text. It checks ~40 invariants every frame and, after each burst, that every Mac
 agrees on the rooms, toys and who is where. It saves rooms, so it requires `LAZYROOM_WORLD`), `LAZYROOM_CODE=XXXX-XXXX-XXXX` (house code for `--bot`

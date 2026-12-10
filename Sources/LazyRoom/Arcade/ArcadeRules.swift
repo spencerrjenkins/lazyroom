@@ -907,32 +907,42 @@ enum ArcadeRules {
             if x != 0, let m = moves.first(where: { (view.cells[$0.a] - $0.b) == (view.cells[$0.a] ^ x) }) { return m }
             return moves.randomElement(using: &rng)
         }
-        let lookahead = moves.count <= 60 && view.kind != .gomoku && view.kind != .hex && view.kind != .go
-        var best: [ArcadeMove] = []
-        var bestScore = -Double.infinity
-        for m in moves {
+        let lookahead = moves.count <= 60 && view.kind != .gomoku && view.kind != .hex && view.kind != .go || view.kind == .chess
+        // Every move gets its own look at the future, on whichever core is free.
+        let scores = Par.map(moves.count, grain: lookahead ? 2 : 6) { i -> Double in
+            let m = moves[i]
+            if view.kind == .go, goFillsOwnEye(view, m.a) { return -1000 }
             var t = view
             apply(&t, m)
-            var score: Double
-            if t.result == seat { score = 100_000 }
-            else if t.result == 2 { score = -50 }
-            else {
-                score = evaluate(t, seat)
-                if lookahead, t.result == -1, t.turn != seat {
-                    var worst = Double.infinity
-                    for r in legalMoves(t).prefix(48) {
-                        var u = t
-                        fastApply(&u, r)
-                        let e = u.result == 1 - seat ? -50_000 : evaluate(u, seat)
-                        worst = min(worst, e)
-                    }
-                    if worst < .infinity { score = worst }
-                }
+            if t.result == seat { return 100_000 }
+            if t.result == 1 - seat { return -90_000 }
+            if t.result == 2 { return -50 }
+            guard lookahead, t.turn != seat else { return evaluate(t, seat) }
+            var worst = Double.infinity
+            for r in legalMoves(t) {
+                var u = t
+                fastApply(&u, r)
+                var e = u.result == 1 - seat ? -50_000 : evaluate(u, seat)
+                // `fastApply` doesn't notice checkmate, and being mated is worth noticing.
+                if u.kind == .chess, chessInCheck(u.cells, seat), chessMoves(u).isEmpty { e = -50_000 }
+                worst = min(worst, e)
             }
-            score += Double.random(in: 0..<0.6, using: &rng)
+            return worst < .infinity ? worst : evaluate(t, seat)
+        }
+        var best: [ArcadeMove] = []
+        var bestScore = -Double.infinity
+        let noise = view.kind == .go || view.kind == .hex ? 0.15 : 0.6
+        for (m, s) in zip(moves, scores) {
+            // In Go, a move that gains nothing is worse than no move: pass, and let the game end.
+            let score = s + (m.a == 81 && view.kind == .go ? 0.45 : Double.random(in: 0..<noise, using: &rng))
             if score > bestScore + 0.001 { bestScore = score; best = [m] } else if abs(score - bestScore) <= 0.001 { best.append(m) }
         }
         return best.randomElement(using: &rng)
+    }
+
+    private static func goFillsOwnEye(_ s: ArcadeState, _ i: Int) -> Bool {
+        guard i < 81 else { return false }
+        return goNeighbors(i).allSatisfy { s.cells[$0] == s.turn + 1 && goGroup(s.cells, $0).liberties > 1 }
     }
 
     /// Like `apply`, skipping chess's costly end-of-game check.
@@ -975,14 +985,86 @@ enum ArcadeRules {
         case .mancala: return Double(s.cells[6] - s.cells[13]) * sign
         case .morris:
             let a = s.cells.filter { $0 == 1 }.count, b = s.cells.filter { $0 == 2 }.count
-            return Double(a - b) * sign + (s.aux[2] == 1 && s.turn == seat ? 2 : 0)
-        case .go:
-            let g = goScore(s.cells)
-            return Double(g.black - g.white) * sign + Double(s.aux[2] - s.aux[3]) * sign
-        case .gomoku, .connectFour, .ticTacToe, .hex:
+            // Someone about to take a piece has as good as taken it. (That's also why it blocks mills.)
+            var v = Double(a - b) * sign + (s.aux[2] == 1 ? (s.turn == seat ? 2 : -2) : 0)
+            for m in morrisMills {      // two in a row with the third place open
+                let x = m.filter { s.cells[$0] == seat + 1 }.count, y = m.filter { s.cells[$0] == 2 - seat }.count
+                if x == 2, y == 0 { v += 0.3 } else if y == 2, x == 0 { v -= 0.35 }
+            }
+            return v
+        case .go: return goEstimate(s, seat)
+        case .gomoku: return fiveScore(s.cells, seat)
+        case .hex: return Double(hexDistance(s.cells, 1 - seat) - hexDistance(s.cells, seat)) * 3 + lineScore(s, seat) * 0.01
+        case .connectFour, .ticTacToe:
             return lineScore(s, seat)
         default: return 0
         }
+    }
+
+    /// Gomoku: every stretch of five that only one side has stones in. It's the opponent's move, so
+    /// their fours count as lost games and their open threes as emergencies.
+    private static func fiveScore(_ c: [Int], _ seat: Int) -> Double {
+        let mine = [0.0, 0.4, 3, 22, 160, 0], theirs = [0.0, 0.5, 4, 60, 20_000, 0]
+        var v = 0.0
+        for r in 0..<15 { for k in 0..<15 { for (dr, dk) in [(0, 1), (1, 0), (1, 1), (1, -1)] {
+            let er = r + dr * 4, ek = k + dk * 4
+            guard er < 15, ek >= 0, ek < 15 else { continue }
+            var x = 0, y = 0
+            for n in 0..<5 {
+                let s = c[(r + dr * n) * 15 + k + dk * n]
+                if s == seat + 1 { x += 1 } else if s != 0 { y += 1 }
+            }
+            if y == 0 { v += mine[x] } else if x == 0 { v -= theirs[y] }
+        } } }
+        return v
+    }
+
+    /// How many more stones this side needs to connect, at the very least.
+    private static func hexDistance(_ c: [Int], _ seat: Int) -> Int {
+        let me = seat + 1
+        var dist = [Int](repeating: 999, count: 121)
+        var now: [Int] = [], next: [Int] = []       // reached at this cost; reached at one more
+        func reach(_ i: Int, _ d: Int) {
+            guard c[i] == 0 || c[i] == me else { return }
+            let cost = d + (c[i] == me ? 0 : 1)
+            guard cost < dist[i] else { return }
+            dist[i] = cost
+            if cost == d { now.append(i) } else { next.append(i) }
+        }
+        for k in 0..<11 { reach(seat == 0 ? k : k * 11, 0) }
+        var d = 0
+        while !now.isEmpty || !next.isEmpty {
+            if now.isEmpty { now = next; next = []; d += 1 }
+            let p = now.removeLast()
+            guard dist[p] == d else { continue }
+            for q in hexNeighbors(p) { reach(q, d) }
+        }
+        return (0..<11).map { dist[seat == 0 ? 110 + $0 : $0 * 11 + 10] }.min() ?? 999
+    }
+
+    /// Go: each stone leans on the points around it; whoever leans hardest owns the point, including
+    /// points with a lone stone of the other color on them. Groups about to be captured count as captured.
+    private static func goEstimate(_ s: ArcadeState, _ seat: Int) -> Double {
+        var lean = [Double](repeating: 0, count: 81)
+        let me = seat + 1
+        for i in 0..<81 where s.cells[i] != 0 {
+            let sign = s.cells[i] == me ? 1.0 : -1.0, r = i / 9, c = i % 9
+            for dr in -3...3 { for dc in -3...3 {
+                let d = abs(dr) + abs(dc), rr = r + dr, cc = c + dc
+                if d <= 3, rr >= 0, rr < 9, cc >= 0, cc < 9 { lean[rr * 9 + cc] += sign * [4.0, 2, 1, 0.5][d] }
+            } }
+        }
+        var v = lean.reduce(0) { $0 + min(max($1 / 3, -1), 1) }
+        v += Double(s.aux[2 + seat] - s.aux[3 - seat]) * 1.0
+        var seen = Set<Int>()
+        for i in 0..<81 where s.cells[i] != 0 && !seen.contains(i) {
+            let g = goGroup(s.cells, i)
+            seen.formUnion(g.stones)
+            let n = Double(g.stones.count), mine = s.cells[i] == me
+            if g.liberties == 1 { v += mine ? -2 * n - 1 : (s.turn == seat ? 2 : 0.8) * n }   // they move next: a group in danger is gone
+            else if g.liberties == 2 { v += mine ? -0.3 * n : 0.3 * n }
+        }
+        return v
     }
 
     /// Rewards owning long lines (and the middle), and punishes the opponent's.

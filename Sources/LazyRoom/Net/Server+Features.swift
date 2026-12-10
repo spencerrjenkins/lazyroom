@@ -51,13 +51,14 @@ struct ChaseHostState {
         var path: [SIMD2<Float>] = []
         var repathAt: Double = 0
         var wander: SIMD2<Float>?
+        var rng: SplitMix64          // its own dice, so they can all think at the same time
     }
     var grid: NavGrid
     var lurkers: [Lurker] = []
     var spawns: [SIMD2<Float>]
     var started: Double
     var lastExtra: Double
-    var consumed = Set<UInt32>()
+    var consumed: [UInt32: Double] = [:]     // drinks taken → when the stand refills
     var nextID: UInt32 = 1
     var lastSend: Double = 0
 }
@@ -68,6 +69,7 @@ extension RoomServer {
     func editLock(_ ri: Int) -> EditLock {
         let room = rooms[ri]
         if let r = races[room.id], r.race.phase != .done { return .running }
+        if let m = lasers[room.id]?.match, m.phase != .done { return .running }
         if soloRunners[room.id]?.isEmpty == false { return .running }
         return room.isChallenge ? .layout : .none
     }
@@ -80,6 +82,8 @@ extension RoomServer {
             broadcast(.soloRunners(room: rid, ids: Array(soloRunners[rid] ?? [])))
         }
         for item in Array(poolGames.keys) where poolGames[item]?.info.players.contains(id) == true { poolLeave(id, item) }
+        endParkour(id)
+        leaveLasers(id)
     }
 
     func forgetPlayer(_ id: UInt32) {
@@ -90,6 +94,8 @@ extension RoomServer {
         for item in Array(poolGames.keys) where poolGames[item]?.info.players.contains(id) == true { poolLeave(id, item) }
         for tid in Array(arcadeTables.keys) { arcadeLeave(id, tid) }
         baskets[id] = nil
+        endParkour(id)
+        leaveLasers(id)
     }
 
     /// A piece of furniture is gone: so is whatever was going on at it.
@@ -107,7 +113,8 @@ extension RoomServer {
         let t = now
         for (item, st) in stoves { send(.stove(room: st.room, item: item, state: st.snapshot(t)), to: c) }
         for (rid, set) in soloRunners where !set.isEmpty { send(.soloRunners(room: rid, ids: Array(set)), to: c) }
-        for (rid, ch) in chases where !ch.consumed.isEmpty { send(.arenaPickups(room: rid, consumed: Array(ch.consumed), by: 0), to: c) }
+        for rid in lasers.keys { send(.laserMatch(room: rid, match: laserSnapshot(rid)), to: c) }
+        for (rid, ch) in chases where !ch.consumed.isEmpty { send(.arenaPickups(room: rid, consumed: Array(ch.consumed.keys), by: 0), to: c) }
     }
 
     // MARK: Messages
@@ -124,7 +131,7 @@ extension RoomServer {
                                                 : "🧪 \(info.profile.name) put the drone limits back."))
             if !o.unlimitedDrones { trimDrones() }
         case .recallAllDrones:
-            removeDrones { _ in true }
+            removeDrones()
         case let .soloRun(rid, running):
             guard info.roomID == rid else { return }
             let changed = running ? soloRunners[rid, default: []].insert(c.id).inserted : soloRunners[rid]?.remove(c.id) != nil
@@ -133,11 +140,7 @@ extension RoomServer {
         case let .arcadeCreate(kind, cpu, invite): arcadeCreate(c, kind, cpu: cpu, invite: invite)
         case .arcadeJoin(let t): arcadeJoin(c, t)
         case .arcadeWatch(let t):
-            guard let h = arcadeTables[t], !h.table.seats.contains(c.id), h.watchers.count < 32 else { return }
-            h.watchers.insert(c.id)
-            h.table.watchers = h.watchers.count
-            broadcast(.arcadeTable(h.table))
-            send(.arcadeState(table: t, state: ArcadeRules.view(h.state, seat: -1), seat: -1), to: c)
+            arcadeWatch(c, t)
         case .arcadeLeave(let t): arcadeLeave(c.id, t)
         case let .arcadeMove(t, m): arcadeMove(c, t, m)
         case .arcadeResign(let t):
@@ -189,7 +192,8 @@ extension RoomServer {
             st.state.cooking = dish
             st.state.chef = info.profile.name
             st.startedAt = now
-            st.token += 1
+            cookToken += 1                // never reused: an old timer can't speak for the next meal
+            st.token = cookToken
             stoves[stove] = st
             broadcast(.stove(room: st.room, item: stove, state: st.snapshot(now)))
             let token = st.token
@@ -202,8 +206,11 @@ extension RoomServer {
                 self.broadcast(.notice("🔥 Something's burning in the kitchen…"))
             }
         case .cookServe(let stove):
-            guard let (ri, _) = stoveNear(c, stove), let st = stoves[stove], let kind = st.state.cooking,
-                  rooms[ri].props.count < kMaxPropsPerRoom else { return }
+            guard let (ri, _) = stoveNear(c, stove), let st = stoves[stove], let kind = st.state.cooking else { return }
+            guard rooms[ri].props.count < kMaxPropsPerRoom else {
+                send(.notice("No room for another plate: this room is full of toys and dishes. Eat or remove something first."), to: c)
+                return
+            }
             let t = now - st.startedAt
             stoves[stove] = nil
             broadcast(.stove(room: st.room, item: stove, state: nil))
@@ -221,12 +228,23 @@ extension RoomServer {
         case let .arenaPickup(rid, item):
             guard info.roomID == rid, var ch = chases[rid], let r = races[rid], r.race.phase == .running,
                   r.race.participants.contains(c.id), !r.race.finishers.contains(where: { $0.id == c.id }),
-                  !ch.consumed.contains(item), let ri = rooms.firstIndex(where: { $0.id == rid }),
+                  ch.consumed[item] == nil, let ri = rooms.firstIndex(where: { $0.id == rid }),
                   let it = rooms[ri].items.first(where: { $0.id == item }), it.kind == .energyDrink,
                   simd_distance(SIMD2(it.x, it.z), SIMD2(info.pose.x, info.pose.z)) < 2.0 else { return }
-            ch.consumed.insert(item)
+            ch.consumed[item] = now + kDrinkRespawnSeconds
             chases[rid] = ch
-            broadcast(.arenaPickups(room: rid, consumed: Array(ch.consumed), by: c.id))
+            broadcast(.arenaPickups(room: rid, consumed: Array(ch.consumed.keys), by: c.id))
+        case let .laserStart(rid, config): laserStart(c, rid, config)
+        case let .laserJoin(rid, team): laserJoin(c, rid, team)
+        case .laserLeave(let rid): if lasers[rid] != nil { leaveLaser(c.id, rid) }
+        case .laserGo(let rid):
+            if let st = lasers[rid], st.match.phase == .lobby, st.match.player(c.id) != nil { advanceLaser(rid, token: st.token) }
+        case let .laserFire(rid, origin, dir): laserFire(c, rid, origin, dir)
+        case .laserNewMap(let rid): laserNewMap(c, rid)
+
+        case .parkourStart(let rid): startParkour(c, rid)
+        case let .parkourEnd(rid, meters): if parkourRuns[c.id]?.room == rid { endParkour(c.id, meters: meters) }
+        case let .regenParkour(rid, info): regenParkour(c, rid, info)
         default:
             break
         }
@@ -234,10 +252,9 @@ extension RoomServer {
 
     /// Back to the old limits: the newest drones stay, and timers apply again from now on.
     func trimDrones() {
-        var byRoom: [UInt32: [Drone]] = [:]
-        for d in drones.values { byRoom[d.room, default: []].append(d) }
-        for list in byRoom.values where list.count > Self.maxDronesPerRoom {
-            for d in list.sorted(by: { $0.born < $1.born }).dropLast(Self.maxDronesPerRoom) { removeDrone(d.id, popped: true) }
+        for (rid, swarm) in swarms where swarm.count > Self.maxDronesPerRoom {
+            let keep = Set(swarm.suffix(Self.maxDronesPerRoom).map(\.id))
+            dropDrones { r, d in r == rid && !keep.contains(d.id) }
         }
     }
 
@@ -292,13 +309,31 @@ extension RoomServer {
         if let invite, let o = clients[invite], o.info != nil, !cpu { send(.arcadeInvite(table: id, from: c.id), to: o) }
     }
 
+    func arcadeWatch(_ c: Client, _ tid: UInt32) {
+        guard let h = arcadeTables[tid], !h.table.seats.contains(c.id), h.watchers.count < 32 else { return }
+        h.watchers.insert(c.id)
+        h.table.watchers = h.watchers.count
+        broadcast(.arcadeTable(h.table))
+        send(.arcadeState(table: tid, state: ArcadeRules.view(h.state, seat: -1), seat: -1), to: c)
+    }
+
     func arcadeJoin(_ c: Client, _ tid: UInt32) {
-        guard let h = arcadeTables[tid], !h.table.seats.contains(c.id), let seat = h.table.seats.firstIndex(of: 0) else { return }
+        guard let h = arcadeTables[tid], !h.table.seats.contains(c.id) else { return }
+        guard let seat = h.table.seats.firstIndex(of: 0) else {
+            // Someone was faster. Watching beats staring at a spinner.
+            send(.notice("That seat was just taken. You're watching instead."), to: c)
+            arcadeWatch(c, tid)
+            return
+        }
         for other in Array(arcadeTables.keys) where other != tid && arcadeTables[other]?.table.seats.contains(c.id) == true { arcadeLeave(c.id, other) }
         h.watchers.remove(c.id)
         h.table.watchers = h.watchers.count
         h.table.seats[seat] = c.id
         h.table.names[seat] = c.info!.profile.name
+        if h.state.result != -1 {   // the last game here is over: sitting down starts the next one
+            h.table.rematch.removeAll()
+            h.state = ArcadeRules.new(h.table.kind, seed: hostRNG.next())
+        }
         arcadePush(h)
     }
 
@@ -368,15 +403,22 @@ extension RoomServer {
         let tid = h.table.id
         queue.asyncAfter(deadline: .now() + 0.55) { [weak self, weak h] in
             guard let self, let h, self.arcadeTables[tid] === h else { return }
-            h.cpuScheduled = false
-            guard h.state.result == -1, h.table.seats[h.state.turn] == kArcadeCPU else { return }
-            if let m = ArcadeRules.cpuMove(ArcadeRules.view(h.state, seat: h.state.turn), rng: &self.hostRNG),
-               ArcadeRules.legalMoves(h.state).contains(m) {
-                ArcadeRules.apply(&h.state, m)
-            } else if let m = ArcadeRules.legalMoves(h.state).first {
-                ArcadeRules.apply(&h.state, m)   // never leave a game stuck
+            guard h.state.result == -1, h.table.seats[h.state.turn] == kArcadeCPU else { h.cpuScheduled = false; return }
+            // It thinks on other threads (several of them); the house doesn't wait for it.
+            let asked = h.state
+            let view = ArcadeRules.view(asked, seat: asked.turn)
+            var dice = SplitMix64(seed: self.hostRNG.next())
+            DispatchQueue.global(qos: .userInitiated).async {
+                let m = ArcadeRules.cpuMove(view, rng: &dice)
+                self.queue.async {
+                    guard self.arcadeTables[tid] === h else { return }
+                    h.cpuScheduled = false
+                    guard h.state == asked, !h.table.open else { self.arcadeCPUIfNeeded(h); return }   // the game moved on meanwhile
+                    let legal = ArcadeRules.legalMoves(asked)
+                    if let m = m.flatMap({ legal.contains($0) ? $0 : nil }) ?? legal.first { ArcadeRules.apply(&h.state, m) }   // never leave a game stuck
+                    self.arcadePush(h)
+                }
             }
-            self.arcadePush(h)
         }
     }
 
@@ -412,7 +454,8 @@ extension RoomServer {
 
     func tickPool() {
         guard poolActive else { return }
-        poolFrameSkip.toggle()
+        struct Job { var item: UInt32; var rid: UInt32; var game: PoolGame; var world: PoolWorld }
+        var jobs: [Job] = []
         for (item, g) in poolGames where g.rolling {
             guard let rid = poolRooms[item], let ri = rooms.firstIndex(where: { $0.id == rid }),
                   let table = rooms[ri].items.first(where: { $0.id == item }) else { continue }
@@ -425,22 +468,23 @@ extension RoomServer {
                     boxes.append((bb.lo, bb.hi, it.kind.spec.label.lowercased()))
                 }
             }
-            var people: [(id: UInt32, pos: SIMD3<Float>, name: String)] = []
-            var cats: [UInt32] = []
-            for c in clients.values {
-                guard let i = c.info, i.roomID == rid else { continue }
-                people.append((c.id, SIMD3(i.pose.x, i.pose.y, i.pose.z), i.profile.name))
-                if i.profile.cat != nil { cats.append(c.id) }
-            }
-            let world = PoolWorld(item: table, roomHalf: SIMD2(rooms[ri].width / 2, rooms[ri].depth / 2),
-                                  boxes: boxes, people: people, catOwners: cats)
-            var events: [PoolEvent] = []
-            // 33 ms at 240 Hz.
-            for _ in 0..<8 where g.rolling { events += g.step(1.0 / 240, world: world) }
-            let frame = Wire.poolFrame(item: item, balls: g.positions)
-            for c in clients.values where c.info?.roomID == rid { c.conn.send(frame) }
-            if !events.isEmpty { broadcast(.poolEvents(room: rid, item: item, events: events)) }
-            if !g.rolling || events.contains(where: { $0.kind == .catSwat }) { broadcast(.poolState(room: rid, info: g.info)) }
+            let sim = simRoom(ri)
+            jobs.append(Job(item: item, rid: rid, game: g, world: PoolWorld(
+                item: table, roomHalf: sim.half, boxes: boxes,
+                people: sim.people.map { ($0.id, SIMD3($0.pose.x, $0.pose.y, $0.pose.z), $0.name) },
+                catOwners: sim.people.filter(\.hasCat).map(\.id))))
+        }
+        // Tables don't know about each other: each gets a core.
+        let events = Par.map(jobs.count) { i -> [PoolEvent] in
+            let g = jobs[i].game
+            var ev: [PoolEvent] = []
+            for _ in 0..<8 where g.rolling { ev += g.step(1.0 / 240, world: jobs[i].world) }   // 33 ms at 240 Hz
+            return ev
+        }
+        for (j, ev) in zip(jobs, events) {
+            sendRoom(j.rid, Wire.poolFrame(item: j.item, balls: j.game.positions))
+            if !ev.isEmpty { broadcast(.poolEvents(room: j.rid, item: j.item, events: ev)) }
+            if !j.game.rolling || ev.contains(where: { $0.kind == .catSwat }) { broadcast(.poolState(room: j.rid, info: j.game.info)) }
         }
     }
 
@@ -472,7 +516,7 @@ extension RoomServer {
             (people.map { simd_distance($0, a) }.min() ?? 0) < (people.map { simd_distance($0, b) }.min() ?? 0)
         } ?? .zero
         let face = Int.random(in: 0..<kLurkerFaces, using: &hostRNG)
-        ch.lurkers.append(.init(id: ch.nextID, face: face, pos: spot))
+        ch.lurkers.append(.init(id: ch.nextID, face: face, pos: spot, rng: SplitMix64(seed: hostRNG.next())))
         ch.nextID &+= 1
     }
 
@@ -500,6 +544,10 @@ extension RoomServer {
             guard var ch = chases[rid], let st = races[rid], st.race.phase == .running,
                   let ri = rooms.firstIndex(where: { $0.id == rid }) else { chases[rid] = nil; continue }
             let elapsed = t - ch.started
+            // Empty stands get a new can after a while.
+            let before = ch.consumed.count
+            ch.consumed = ch.consumed.filter { $0.value > t }
+            if ch.consumed.count != before { broadcast(.arenaPickups(room: rid, consumed: Array(ch.consumed.keys), by: 0)) }
             // More of them as the round goes on.
             if t - ch.lastExtra > kLurkerExtraEvery, ch.lurkers.count < kLurkerMax {
                 ch.lastExtra = t
@@ -513,18 +561,23 @@ extension RoomServer {
             var catcher: [UInt32: Int] = [:]
             if elapsed >= kChaseGraceSeconds {
                 let speed = kLurkerStartSpeed + (kLurkerTopSpeed - kLurkerStartSpeed) * min(Float(elapsed - kChaseGraceSeconds) / kLurkerRampSeconds, 1)
-                for i in ch.lurkers.indices {
-                    stepLurker(&ch.lurkers[i], grid: ch.grid, room: rooms[ri], hunted: hunted, speed: speed, now: t, dt: 1.0 / 30)
-                    let p = ch.lurkers[i].pos
-                    for (id, pose) in hunted where simd_distance(p, SIMD2(pose.x, pose.z)) < kLurkerCatchRadius && pose.y < 2.0 {
+                // Finding a way through the arena is the slow part: one core per lurker.
+                let pack = ch.lurkers, grid = ch.grid, half = SIMD2(rooms[ri].width / 2, rooms[ri].depth / 2)
+                ch.lurkers = Par.map(pack.count) { i in
+                    var l = pack[i]
+                    Self.stepLurker(&l, grid: grid, half: half, hunted: hunted, speed: speed, now: t, dt: 1.0 / 30)
+                    return l
+                }
+                for l in ch.lurkers {
+                    for (id, pose) in hunted where simd_distance(l.pos, SIMD2(pose.x, pose.z)) < kLurkerCatchRadius && pose.y < 2.0 {
                         caught.insert(id)
-                        catcher[id] = ch.lurkers[i].face
+                        catcher[id] = l.face
                     }
                 }
             }
             chases[rid] = ch
-            let frame = Packet(kind: .lurkers, payload: Wire.dronesFrame(ch.lurkers.map { ($0.id, UInt32($0.face), SIMD3($0.pos.x, 0, $0.pos.y)) }).payload)
-            for c in clients.values where c.info?.roomID == rid { c.conn.send(frame) }
+            let pack = ch.lurkers
+            sendRoom(rid, Packet(kind: .lurkers) { Wire.dronesPayload(pack.count) { (pack[$0].id, UInt32(pack[$0].face), SIMD3(pack[$0].pos.x, 0, pack[$0].pos.y)) } })
             for id in caught {
                 guard let name = clients[id]?.info?.profile.name else { continue }
                 let secs = t - st.startTime
@@ -539,7 +592,7 @@ extension RoomServer {
         }
     }
 
-    func stepLurker(_ l: inout ChaseHostState.Lurker, grid: NavGrid, room: Room, hunted: [(UInt32, Pose)], speed: Float, now t: Double, dt: Float) {
+    static func stepLurker(_ l: inout ChaseHostState.Lurker, grid: NavGrid, half: SIMD2<Float>, hunted: [(UInt32, Pose)], speed: Float, now t: Double, dt: Float) {
         // Crouching quiets you down; sprinting makes you easy to hear.
         var best: (pos: SIMD2<Float>, y: Float, felt: Float)?
         for (_, p) in hunted {
@@ -562,8 +615,8 @@ extension RoomServer {
             }
         } else {
             if l.wander == nil || simd_distance(l.wander!, l.pos) < 1 {
-                let hw = room.width / 2 - 1, hd = room.depth / 2 - 1
-                l.wander = SIMD2(Float.random(in: -hw...hw, using: &hostRNG), Float.random(in: -hd...hd, using: &hostRNG))
+                let hw = half.x - 1, hd = half.y - 1
+                l.wander = SIMD2(Float.random(in: -hw...hw, using: &l.rng), Float.random(in: -hd...hd, using: &l.rng))
                 l.repathAt = 0
             }
             goal = l.wander!

@@ -64,6 +64,45 @@ enum FeatureDemo {
                 let l = LurkerState(id: UInt32(f + 1), face: f, pos: SIMD3(Float(f - 2) * 2.3, 0, -2.5 - abs(Float(f - 2)) * 0.6), now: 1e12)
                 g.lurkers[l.id] = l
             }
+        case "--parkour":
+            let info = ParkourInfo(seed: 77, level: 5, ramp: true)
+            g.rooms[0] = Room.parkourRoom(id: g.rooms[0].id, name: "Parkour", info: info)
+            g.cats.removeAll()
+            let course = ParkourCourse(info)
+            let ids = g.avatars.keys.sorted()
+            g.parkour = ParkourPlay(info, at: course.stage(1).spawn)
+            g.parkour?.checkpoint = 8
+            for (n, id) in ids.enumerated() { g.avatars[id]?.emote = .none; g.avatars[id]?.pos = course.stage(n + 1).spawn; g.avatars[id]?.yaw = .pi }
+            g.avatars[g.myID]?.pos = course.stage(CommandLine.arguments.contains("--overview") ? 6 : 1).spawn
+            g.parkour?.body = ParkourBody(pos: g.avatars[g.myID]!.pos)
+            g.camTarget = g.avatars[g.myID]!.pos
+            g.firstPerson = !CommandLine.arguments.contains("--overview")
+            g.camYaw = 0.25
+            g.camPitch = 0.45
+            g.camDist = 12
+            g.fpPitch = -0.12
+        case "--laser":
+            var c = LaserConfig()
+            c.teams = CommandLine.arguments.contains("--solo") ? 0 : 2
+            g.rooms[0] = LaserMapGenerator.makeRoom(id: g.rooms[0].id, name: "Laser", info: LaserInfo(seed: 5, size: 24, teams: c.teams))
+            g.cats.removeAll()
+            var m = LaserMatch(phase: .running, organizer: 1, organizerName: "Spencer", config: c, teamScores: [120, 85], remaining: 190)
+            let spots: [SIMD2<Float>] = [[-5.5, -6.2], [-7, -8.6], [-8.4, -7.4], [-6.0, -8.9]]
+            for (n, id) in g.avatars.keys.sorted().enumerated() {
+                guard let a = g.avatars[id] else { continue }
+                a.emote = .none
+                a.pos = SIMD3(spots[n % 4].x, 0, spots[n % 4].y)
+                a.yaw = 0.6 - Float(n) * 0.5
+                m.players.append(LaserPlayer(id: id, name: a.profile.name, team: n % 2, score: 40 + n * 10, tags: n, tagged: 1, downFor: n == 2 ? 6 : 0))
+            }
+            m.bases = g.rooms[0].laserBases.enumerated().map { LaserBaseState(team: $0.offset, item: $0.element.id, downFor: 0, hitsBy: [0, 1]) }
+            g.laserMatches[g.rooms[0].id] = LaserMatchInfo(match: m, received: raceClock())
+            g.firstPerson = !CommandLine.arguments.contains("--overview")
+            g.camYaw = 0.62
+            g.camPitch = 0.9
+            g.camDist = 26
+            g.fpPitch = -0.08
+            if g.firstPerson { g.laserBeams = [LaserBeam(from: SIMD3(-7, 1.1, -8.6), to: SIMD3(-10, 1.3, -10), color: LaserTeam.colors[1], start: CACurrentMediaTime() + 3)] }
         default:   // --cats
             let ids = Array(g.avatars.keys.sorted())
             let cats = [cat(.tabby, .bell, fur: 0xE8A25C, accent: 0x9C5A28, name: "Mochi"),
@@ -186,6 +225,34 @@ enum FeatureDemo {
             write("room-arena-idle", 1180, 760, RoomScreen().environmentObject(g))
             g.races[rid] = RaceInfo(race: MazeRace(phase: .running, organizer: g.myID, organizerName: "Spencer", participants: [g.myID, 2], finishers: [], remaining: 0, elapsed: 37), received: raceClock())
             write("room-arena-chase", 1180, 760, RoomScreen().environmentObject(g))
+        }
+        RenderSettings.persist = false
+        do {
+            let g = GameState()
+            load(g, scene: "--laser")
+            g.phase = .inRoom
+            let rid = g.currentRoomID
+            let running = g.laserMatches[rid]!
+            write("room-laser-running", 1180, 760, RoomScreen().environmentObject(g))
+            var m = running.match
+            m.phase = .lobby; m.remaining = 14
+            g.laserMatches[rid] = LaserMatchInfo(match: m, received: raceClock())
+            write("laser-lobby", 420, 260, LaserHUD(room: g.rooms[0]).environmentObject(g))
+            m.phase = .done; m.winners = [0]; m.verdict = "Red hit Blue's home base 3 times!"
+            m.bases[1].hitsBy = [3, 0]
+            g.laserMatches[rid] = LaserMatchInfo(match: m, received: raceClock())
+            write("laser-done", 420, 320, LaserHUD(room: g.rooms[0]).environmentObject(g))
+            g.laserMatches[rid] = nil
+            write("laser-setup", 420, 260, LaserHUD(room: g.rooms[0]).environmentObject(g))
+            load(g, scene: "--parkour")
+            g.phase = .inRoom
+            let room = g.rooms[0]
+            write("parkour-idle", 420, 220, ParkourHUD(room: room, info: room.parkour!).environmentObject(g))
+            g.parkourHUD = ParkourHUDState(meters: 214, lives: 2, running: true, stage: 40, difficulty: 54)
+            write("parkour-running", 420, 220, ParkourHUD(room: room, info: room.parkour!).environmentObject(g))
+            g.settings.dofAmount = 0.4
+            write("settings", 520, 720, SettingsSheet().environmentObject(g))
+            write("new-room", 360, 520, NewRoomSheet().environmentObject(g))
         }
         write("crack", 1000, 640, ZStack { Color.gray; ScreenCrackOverlay(start: CACurrentMediaTime()) })
         for f in 0..<kLurkerFaces { write("lurker-\(f)", 512, 512, JumpScareOverlay(scare: JumpScare(face: f))) }

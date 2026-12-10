@@ -181,6 +181,8 @@ final class PoolGame {
         guard info.players.count < 2 else { return false }
         info.players.append(id)
         info.names.append(name)
+        // Taking over from someone who left mid-game: you get what the other player isn't shooting at.
+        if info.players.count == 2, info.groups.count == 2, info.groups[0] != 0 { info.groups[1] = 3 - info.groups[0] }
         if info.players.count == 2 && info.shots == 0 { info.message = "\(info.names[0]) breaks." }
         return true
     }
@@ -233,7 +235,7 @@ final class PoolGame {
             if info.balls[i].escaped { stepLoose(i, dt, w, &ev); continue }
             var b = info.balls[i]
             var v = vel[b.id]
-            if b.pos.y > 0 || v.y > 0 {
+            if b.pos.y > 0 || v.y != 0 {     // also one struck downward: it lands at once, then rolls (and slows) as usual
                 v.y -= gravity * dt
                 b.pos.y += v.y * dt
                 if b.pos.y <= 0 {
@@ -264,7 +266,14 @@ final class PoolGame {
                         ev.append(PoolEvent(kind: .pocket, target: UInt32(b.id)))
                         break
                     }
-                    if d < PoolTable.pocketRadius + 0.05 { nearPocket = true }
+                    if d < PoolTable.pocketRadius + 0.05 {
+                        nearPocket = true
+                        // Already past the cushions: it's on the lip, and the lip slopes one way.
+                        if abs(flat.x) > PoolTable.halfX - r + 0.004 || abs(flat.y) > PoolTable.halfZ - r + 0.004 {
+                            let pull = (p - flat) / d * (3 * dt)
+                            v.x += pull.x; v.z += pull.y
+                        }
+                    }
                 }
             }
             if b.onTable {
@@ -380,6 +389,7 @@ final class PoolGame {
             vel[id] = w.localDir(v) * 0.6
             vel[id].y = 0
             homing = false
+            if id == 0 { cueEscaped = false }
             info.balls[i] = b
             ev.append(PoolEvent(kind: .say, text: "It came back?! Nobody touch anything."))
             return
@@ -458,12 +468,15 @@ final class PoolGame {
         let escapedNow = pocketedNowEscaped
         pocketedNowEscaped = []
         // A cat's shot is nobody's shot: whatever it sinks stays sunk, and it's still your turn.
-        if catShot {
+        // The same goes for one whose player left while the balls were rolling.
+        if catShot || !info.players.contains(shooter) {
+            let cat = catShot
             catShot = false
             info.phase = .aiming
             for id in escapedNow { respot(id) }
             if pocketedNow.contains(0) { respot(0) }
             if pocketedNow.contains(8) { respot(8) }
+            guard cat else { info.message = "That shot was taken by someone who has left. It doesn't count."; return }
             info.message = pocketedNow.isEmpty ? "The cat regrets nothing." : "The cat sank the \(pocketedNow.map { "\($0)" }.joined(separator: ", ")). It will not be apologizing."
             ev.append(PoolEvent(kind: .say, text: info.message))
             return
@@ -474,6 +487,8 @@ final class PoolGame {
         for id in escapedNow where id != 0 { respot(id) }
         let sunk = pocketedNow.filter { $0 != 0 }
         var myGroup = info.groups.indices.contains(me) ? info.groups[me] : 0
+        // The 8 only counts if your own were gone before this shot.
+        let cleared = myGroup != 0 && !info.balls.contains { ($0.onTable || pocketedNow.contains($0.id)) && PoolTable.group($0.id) == myGroup }
         let wrongFirst = firstHit.map { h in myGroup != 0 && TableGroupClear.notAllowed(h, group: myGroup, balls: info.balls, pocketedNow: pocketedNow) } ?? true
         let foul = cueLost || wrongFirst
         // Solids and stripes get decided by the first ball legally sunk.
@@ -483,8 +498,9 @@ final class PoolGame {
             if info.groups.count > 1 { info.groups[1 - me] = myGroup == 1 ? 2 : 1 }
         }
         // The 8-ball ends the game one way or the other.
-        if sunk.contains(8) {
-            let cleared = myGroup != 0 && !info.balls.contains { $0.onTable && PoolTable.group($0.id) == myGroup }
+        if sunk.contains(8), info.shots == 1, cueLost {
+            respot(8)       // on the break, with the cue ball right behind it: neither a win nor a loss
+        } else if sunk.contains(8) {
             let legal = cleared && !foul
             let name = info.names.indices.contains(me) ? info.names[me] : "Someone"
             let lucky = info.shots == 1

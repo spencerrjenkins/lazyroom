@@ -1,22 +1,33 @@
 import simd
 
-/// Matches `struct Instance` in the shader (128 bytes).
+/// Matches `struct Instance` in the shader (64 bytes): the top three rows of the model matrix and
+/// a color. Normals are worked out on the GPU from the same matrix.
 struct InstanceData {
-    var model: M4
-    var n0: SIMD4<Float>
-    var n1: SIMD4<Float>
-    var n2: SIMD4<Float>
+    var r0: SIMD4<Float>
+    var r1: SIMD4<Float>
+    var r2: SIMD4<Float>
     var color: SIMD4<Float>
 
-    init(_ m: M4, _ c: SIMD3<Float>, glow: Float) {
-        model = m
-        let u = simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
-                              SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
-                              SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
-        let nm = u.inverse.transpose
-        n0 = SIMD4(nm.columns.0, 0); n1 = SIMD4(nm.columns.1, 0); n2 = SIMD4(nm.columns.2, 0)
+    @inline(__always) init(_ m: M4, _ c: SIMD3<Float>, glow: Float) {
+        let t = m.transpose
+        r0 = t.columns.0; r1 = t.columns.1; r2 = t.columns.2
         color = SIMD4(c, glow)
     }
+
+    var model: M4 { M4(columns: (r0, r1, r2, SIMD4(0, 0, 0, 1))).transpose }
+}
+
+/// A soft dark spot under something: x, z, radius, darkness, and how high the floor is there.
+struct Blob {
+    var a: SIMD4<Float>
+    var b: SIMD4<Float>
+    init(_ x: Float, _ z: Float, _ r: Float, _ dark: Float, y: Float = 0.035) { a = SIMD4(x, z, r, dark); b = SIMD4(y, 0, 0, 0) }
+}
+
+/// How someone looks in a game of laser tag.
+struct LaserLook {
+    var color: RGB
+    var down: Bool
 }
 
 /// Instances grouped by mesh, so each mesh kind is one instanced draw call.
@@ -31,12 +42,28 @@ struct InstanceBuckets {
         for i in lists.indices { lists[i].removeAll(keepingCapacity: true) }
     }
 
+    mutating func append(_ o: InstanceBuckets) {
+        for i in lists.indices where !o.lists[i].isEmpty { lists[i] += o.lists[i] }
+    }
+
     var total: Int { lists.reduce(0) { $0 + $1.count } }
 }
 
 enum SceneBuilder {
     /// - hidden: furniture not to draw (energy drinks someone already drank).
     static func buildRoom(_ room: Room, selected: UInt32?, ceiling: Bool, hidden: Set<UInt32> = [], into b: inout InstanceBuckets) {
+        let items = hidden.isEmpty ? room.items : room.items.filter { !hidden.contains($0.id) }
+        // Furniture first, on all cores: a big maze is well over a thousand pieces.
+        let n = Par.chunkCount(items.count, grain: 60)
+        let parts = Locked([InstanceBuckets?](repeating: nil, count: n))
+        Par.chunks(items.count, grain: 60) { k, r in
+            var mine = InstanceBuckets()
+            for i in r { appendItem(items[i], highlighted: items[i].id == selected, into: &mine) }
+            parts.with { $0[k] = mine }
+        }
+        for p in parts.with({ $0 }) { if let p { b.append(p) } }
+
+        if room.parkour != nil { return }   // nothing but sky
         let w = room.width, d = room.depth, h = kWallHeight
         b.add(.quad, S(w, 1, d), room.floorColor.v3)
         if ceiling {
@@ -59,15 +86,24 @@ enum SceneBuilder {
             b.add(.quad, base * T(0, h / 2, 0) * up * S(len, 1, h), wall)
             b.add(.quad, base * T(0, 0.07, 0.006) * up * S(len, 1, 0.14), trim)
         }
-
-        for item in room.items where !hidden.contains(item.id) {
-            appendItem(item, highlighted: item.id == selected, into: &b)
-        }
     }
 
     /// Particle emitters for the room's effect furniture (rebuilt with the static geometry).
     static func roomEffects(_ room: Room, hidden: Set<UInt32> = [], into e: inout EmitterBuckets) {
         for item in room.items where !hidden.contains(item.id) { PropRender.appendEffects(item, into: &e) }
+    }
+
+    /// Lamps, campfires and pads: what lights up the things around it. (Fires flicker; those are added per frame.)
+    static func roomLights(_ room: Room) -> [PointLight] {
+        room.items.compactMap { i in
+            let p = SIMD3<Float>(i.x, 0, i.z)
+            switch i.kind {
+            case .lamp: return PointLight(p + SIMD3(0, 1.45, 0), (i.color.v3 + SIMD3<Float>(1, 0.85, 0.6)) * 0.5, radius: 3.6, power: 0.5)
+            case .teleporter: return PointLight(p + SIMD3(0, 0.5, 0), i.color.v3, radius: 2.4, power: 0.5)
+            case .energyDrink: return PointLight(p + SIMD3(0, 0.6, 0), i.color.v3, radius: 1.8, power: 0.5)
+            default: return nil
+            }
+        }
     }
 
     static func appendItem(_ item: RoomItem, highlighted: Bool, into b: inout InstanceBuckets) {
@@ -95,8 +131,8 @@ enum SceneBuilder {
 
     /// Avatars are rebuilt every animated frame; ~12 instances each.
     /// - held: the toy this avatar holds, drawn in its hand (nil in first person for yourself).
-    static func appendAvatar(_ a: AvatarState, now: Double, held: PropState?, ghost: Bool = false, into b0: inout InstanceBuckets,
-                             shadows: inout [SIMD4<Float>], emitters: inout EmitterBuckets) {
+    static func appendAvatar(_ a: AvatarState, now: Double, held: PropState?, ghost: Bool = false, laser: LaserLook? = nil, floor: Float? = 0, into b0: inout InstanceBuckets,
+                             shadows: inout [Blob], emitters: inout EmitterBuckets) {
         var p = a.profile
         if ghost {
             // Caught in a chase: a pale see-you-later version of yourself.
@@ -160,6 +196,11 @@ enum SceneBuilder {
             rh = hands.1
         }
 
+        if laser != nil, a.emote != .wave, a.emote != .dance {
+            let m = PropRender.holdTransform(.droneLauncher).columns.3
+            rh = SIMD3(m.x, m.y - 0.08, m.z - 0.08)
+        }
+
         var base = T(a.pos + SIMD3(0, bob, 0)) * .rotationY(a.yaw)
         if sway != 0 { base = base * .rotationZ(sway) }
         if let held { PropRender.appendHeld(held, avatarBase: base, into: &b, emitters: &emitters) }
@@ -171,6 +212,15 @@ enum SceneBuilder {
         b.add(.sphere, base * T(0, 1.3, 0) * S(0.56), head)
         b.add(.sphere, base * T(lh) * S(0.15), p.bodyColor.scaled(0.85).v3)
         b.add(.sphere, base * T(rh) * S(0.15), p.bodyColor.scaled(0.85).v3)
+
+        if let laser {
+            // A vest with a light in it, and a blaster. Both go dark while they're out of action.
+            let on = !laser.down, c = laser.color.v3
+            b.add(.capsule, base * T(0, 0.62, 0) * S(1.1, 0.62, 1.1), RGB(hex: 0x23252E).v3)
+            b.add(.cylinder, base * T(0, 0.62, 0) * S(0.675, 0.07, 0.675), on ? c : [0.2, 0.2, 0.22], glow: on ? 0.9 : 0)
+            b.add(.sphere, base * T(0, 0.78, 0.27) * S(0.15, 0.15, 0.1), on ? c : [0.25, 0.1, 0.1], glow: on ? 1 : 0.2)
+            PropRender.appendBlaster(at: base * PropRender.holdTransform(.droneLauncher), color: laser.color, on: on, into: &b)
+        }
 
         switch p.face {
         case .dots:
@@ -221,6 +271,9 @@ enum SceneBuilder {
             }
         }
 
-        shadows.append(SIMD4(a.pos.x, a.pos.z, max(0.2, 0.5 - (bob + a.pos.y) * 0.2), 0.35 * max(0.3, 1 - a.pos.y * 0.5)))
+        if let floor {
+            let up = max(0, a.pos.y - floor) + bob
+            shadows.append(Blob(a.pos.x, a.pos.z, max(0.2, 0.5 - up * 0.2), 0.35 * max(0.3, 1 - up * 0.5), y: floor + 0.035))
+        }
     }
 }
