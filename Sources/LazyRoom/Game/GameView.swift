@@ -11,6 +11,7 @@ final class GameView: MTKView {
     private var lastDrag: NSPoint = .zero
     private var occlusionObserver: NSObjectProtocol?
     private var keyObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var keyUpMonitor: Any?
     private var throwingWithMouse = false
     private(set) var mouseCaptured = false
@@ -52,14 +53,15 @@ final class GameView: MTKView {
             guard let self else { return e }
             if e.type == .keyUp {
                 self.game.keyReleased(e.keyCode)
-            } else if !e.modifierFlags.intersection([.command, .control]).isEmpty {
+            } else if e.modifierFlags.contains(.command) {
                 // While ⌘ is down macOS doesn't send key-ups for letter keys, so a key let go
                 // during a ⌘-shortcut would stay "held" and the avatar would keep walking.
-                self.game.keys.removeAll()
-                self.game.cancelThrowCharge()   // T's key-up won't come either
+                self.game.forgetHeldKeys()      // T's key-up won't come either
             }
             return e
         }
+        // The real answer to "is that key still down?", asked every tick (see pollHeldKeys).
+        game.keyIsDown = { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
     }
 
     required init(coder: NSCoder) { fatalError() }
@@ -69,6 +71,7 @@ final class GameView: MTKView {
         hiddenTimer?.invalidate()
         if let o = occlusionObserver { NotificationCenter.default.removeObserver(o) }
         keyObservers.forEach(NotificationCenter.default.removeObserver)
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         if let m = keyUpMonitor { NSEvent.removeMonitor(m) }
         if mouseCaptured {
             CGAssociateMouseAndMouseCursorPosition(1)
@@ -81,7 +84,7 @@ final class GameView: MTKView {
     /// Hides and locks the cursor so plain mouse movement turns the view, like
     /// most first-person games. Clicking the view captures; Esc releases.
     func captureMouse() {
-        guard !mouseCaptured, game.firstPerson, !game.editMode,
+        guard !mouseCaptured, game.wantsMouseCapture,
               let w = window, w.isKeyWindow, NSApp.isActive else { return }
         w.makeFirstResponder(self)
         w.acceptsMouseMovedEvents = true
@@ -108,12 +111,16 @@ final class GameView: MTKView {
 
     /// Called when first-person or edit mode changes.
     func updateMouseCapture() {
-        if game.firstPerson && !game.editMode { captureMouse() } else { releaseMouse() }
+        if game.wantsMouseCapture { captureMouse() } else { releaseMouse() }
     }
 
     private func look(_ e: NSEvent) {
         if skipNextLook { skipNextLook = false; return }
-        game.look(dx: Float(e.deltaX), dy: Float(e.deltaY))
+        if game.poolAiming != nil {
+            game.poolLook(dx: Float(e.deltaX), dy: Float(e.deltaY))
+        } else {
+            game.look(dx: Float(e.deltaX), dy: Float(e.deltaY))
+        }
     }
 
     // MARK: Draw-on-demand
@@ -167,9 +174,24 @@ final class GameView: MTKView {
 
     /// Forget held keys: their key-ups may never arrive here.
     private func resetKeys() {
-        game.keys.removeAll()
-        game.cancelThrowCharge()
+        game.forgetHeldKeys()
         throwingWithMouse = false
+    }
+
+    /// Called every game tick: modifiers and mouse buttons have the same missed-release problem
+    /// as keys, so ask the system about them too.
+    func pollInput() {
+        let focused = window?.firstResponder === self && window?.isKeyWindow == true
+        let flags = focused ? NSEvent.modifierFlags : []
+        game.shiftHeld = flags.contains(.shift)
+        game.ctrlHeld = flags.contains(.control)
+        if NSEvent.pressedMouseButtons & 1 == 0 {
+            if throwingWithMouse {
+                throwingWithMouse = false
+                game.releaseThrow()
+            }
+            if game.poolAim.charging && game.poolAim.viaMouse { game.poolChargeEnd() }
+        }
     }
 
     func applySettings() {
@@ -201,6 +223,8 @@ final class GameView: MTKView {
         if let o = occlusionObserver { NotificationCenter.default.removeObserver(o) }
         keyObservers.forEach(NotificationCenter.default.removeObserver)
         keyObservers = []
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        workspaceObservers = []
         link?.invalidate()
         link = nil
         linkFPS = 0
@@ -229,9 +253,22 @@ final class GameView: MTKView {
                 self.stopHiddenTicks()
                 self.wake()
             } else {
+                self.resetKeys()
                 self.sleep()
                 self.startHiddenTicks()
             }
+        }
+        // Everything else that can swallow a key-up while we aren't looking: menus (their tracking
+        // loop eats events without the window ever losing focus), sleeping, locking the screen.
+        keyObservers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.resetKeys()
+        })
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspaceObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.releaseMouse()
+                self?.resetKeys()
+            })
         }
         updateDrawableSize()
         w.makeFirstResponder(self)
@@ -255,37 +292,46 @@ final class GameView: MTKView {
 
     override func keyDown(with e: NSEvent) {
         let k = e.keyCode
-        // ⌘/⌃ combinations are shortcuts, never movement.
-        if !e.modifierFlags.intersection([.command, .control]).isEmpty {
+        // ⌘ combinations are shortcuts, never movement. (⌃ is crouch here.)
+        if e.modifierFlags.contains(.command) {
             super.keyDown(with: e)
             return
         }
+        // A key repeat is not a press: it must never bring back a key we've decided is up.
+        if e.isARepeat { return }
         switch k {
         case Key.w, Key.a, Key.s, Key.d, Key.up, Key.down, Key.left, Key.right:
-            game.keys.insert(k)
-            game.wake()
+            game.keyPressed(k)
             return
         default:
             break
         }
-        if e.isARepeat { return }
         switch k {
         case Key.ret: game.chatFocusRequest += 1
-        case Key.space, Key.three: game.emote(.jump)
+        case Key.space where game.poolAiming != nil:
+            game.keyPressed(k)            // so the poll can notice its release too
+            game.poolChargeBegin(viaMouse: false)
+        case Key.space, Key.three: game.jump()
         case Key.one: game.emote(.wave)
         case Key.two: game.emote(.dance)
-        case Key.e: game.emote(.sit)
+        case Key.e: game.useKey()
+        case Key.m: game.meow()
         case Key.b: game.editMode.toggle()
         case Key.v: game.firstPerson.toggle()
         case Key.g: game.grabOrDrop()
         case Key.q: game.dropHeld()
         case Key.f: game.useHeld()
-        case Key.t: game.beginThrowCharge()
+        case Key.t:
+            game.keyPressed(k)            // so the poll can notice its release too
+            game.beginThrowCharge()
         case Key.r where game.editMode: game.rotateSelected()
         case Key.del where game.editMode, Key.fwdDel where game.editMode: game.deleteSelected()
         case Key.esc:
             game.cancelWalk()
-            if mouseCaptured { releaseMouse() } else if game.selectedItemID != nil { game.selectedItemID = nil } else if game.editMode { game.editMode = false }
+            resetKeys()                   // "pausing" with a key held: its key-up may land elsewhere
+            if game.panel != nil { game.panel = nil }
+            else if game.poolAiming != nil { game.closePool() }
+            else if mouseCaptured { releaseMouse() } else if game.selectedItemID != nil { game.selectedItemID = nil } else if game.editMode { game.editMode = false }
         default: break   // unmapped keys do nothing (passing them on makes macOS beep)
         }
     }
@@ -308,9 +354,14 @@ final class GameView: MTKView {
     }
 
     override func mouseDown(with e: NSEvent) {
-        // Control-click is the Mac's right click.
-        if e.modifierFlags.contains(.control) { rightMouseDown(with: e); return }
+        // Control-click is the Mac's right click, except in play, where Control is crouch.
+        if e.modifierFlags.contains(.control) && game.editMode { rightMouseDown(with: e); return }
         window?.makeFirstResponder(self)
+        if mouseCaptured, game.poolAiming != nil {
+            game.poolChargeBegin(viaMouse: true)
+            downPoint = nil
+            return
+        }
         if mouseCaptured {
             if game.swat(ndc: .zero) {
                 // a drone was under the crosshair
@@ -325,7 +376,7 @@ final class GameView: MTKView {
             downPoint = nil
             return
         }
-        if game.firstPerson && !game.editMode {
+        if game.wantsMouseCapture {
             captureMouse()   // first click just grabs the mouse, like most games
             downPoint = nil
             return
@@ -357,6 +408,7 @@ final class GameView: MTKView {
     }
 
     override func mouseUp(with e: NSEvent) {
+        if game.poolAim.charging && game.poolAim.viaMouse { game.poolChargeEnd() }
         if throwingWithMouse {
             throwingWithMouse = false
             game.releaseThrow()

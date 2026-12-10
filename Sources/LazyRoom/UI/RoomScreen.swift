@@ -33,15 +33,30 @@ struct RoomScreen: View {
             // Maze timer / race panel and race invites: top middle, under the toolbar.
             VStack(spacing: 8) {
                 RaceInviteBanner()
-                if let room = game.currentRoom, room.hasCourse { MazeHUD(room: room) }
+                if let i = game.pendingInvite { ArcadeInviteBanner(invite: i) }
+                if let room = game.currentRoom, room.arena != nil, game.panel == nil { ChaseHUD(room: room) }
+                else if let room = game.currentRoom, room.hasCourse { MazeHUD(room: room) }
                 Spacer()
             }
             .padding(.top, 72)
 
-            if game.firstPerson && !game.editMode {
+            if game.firstPerson && !game.editMode && game.poolAiming == nil && game.panel == nil {
                 FirstPersonOverlay(captured: game.mouseCaptured)
                     .allowsHitTesting(false)
             }
+
+            if let hint = game.nearbyHint {
+                VStack {
+                    Spacer()
+                    NearbyHint(text: hint).padding(.bottom, 210)
+                }
+                .allowsHitTesting(false)
+            }
+
+            if let item = game.poolAiming { PoolHUD(item: item) }
+            if let banner = game.poolBanner { PoolBannerView(banner: banner).allowsHitTesting(false) }
+
+            if game.dangerLevel > 0 { DangerVignette(level: game.dangerLevel).allowsHitTesting(false) }
 
             if let r = game.races[game.currentRoomID], r.race.participants.contains(game.myID),
                r.race.phase == .countdown || r.race.phase == .running {
@@ -58,6 +73,18 @@ struct RoomScreen: View {
                         .padding(.bottom, 70)
                 }
             }
+
+            // In front of everything except the things that are meant to be a shock.
+            if game.panel != nil {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                switch game.panel {
+                case .computer: ComputerPanel()
+                case .kitchen: KitchenPanel()
+                case nil: EmptyView()
+                }
+            }
+            if let s = game.crackStart { ScreenCrackOverlay(start: s).ignoresSafeArea().allowsHitTesting(false) }
+            if let scare = game.jumpScare { JumpScareOverlay(scare: scare).ignoresSafeArea().allowsHitTesting(false) }
         }
         .sheet(isPresented: $showProfile) { ProfileSheet().environmentObject(game) }
         .sheet(isPresented: $showSettings) { SettingsSheet().environmentObject(game) }
@@ -84,13 +111,14 @@ struct RoomScreen: View {
             Toggle(isOn: $game.firstPerson) { Label("First person", systemImage: "eye") }
                 .toggleStyle(.button)
                 .disabled(game.mazeForcedFP)
-                .help(game.mazeForcedFP ? "Mazes are first person only." : "See through your avatar's eyes (V). Zooming all the way in or out also switches.")
+                .help(game.mazeForcedFP ? "Mazes and arenas are first person only." : "See through your avatar's eyes (V). Zooming all the way in or out also switches.")
             Toggle(isOn: $game.editMode) { Label("Edit room", systemImage: "hammer.fill") }
                 .toggleStyle(.button)
-                .help("Rearrange furniture (B)")
+                .disabled(game.roomLock == .running)
+                .help(game.roomLock == .running ? "No editing while a run is on." : "Rearrange furniture (B)")
             Button { showProfile = true } label: { Label("Avatar", systemImage: "person.crop.circle") }
             Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                .help("Graphics settings")
+                .help("Graphics and experimental settings")
             Button(role: .destructive) { game.leave() } label: { Label("Leave", systemImage: "door.left.hand.open") }
         }
         .padding(8)
@@ -272,7 +300,7 @@ struct FirstPersonOverlay: View {
 
             VStack {
                 Spacer()
-                Text(captured ? "Esc to free the mouse" : "Click to look around")
+                Text(captured ? "Esc to free the mouse · W W sprint · Shift slow · Ctrl crouch · Space jump" : "Click to look around")
                     .font(.callout.weight(.medium))
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.black.opacity(0.45), in: Capsule())
@@ -410,10 +438,11 @@ struct MazeHUD: View {
 
 struct RecordsList: View {
     let records: [MazeRecord]
+    var title = "BEST TIMES"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("BEST TIMES").font(.caption2.bold()).foregroundStyle(.secondary)
+            Text(title).font(.caption2.bold()).foregroundStyle(.secondary)
             if records.isEmpty {
                 Text("None yet. Be the first!").font(.caption).foregroundStyle(.secondary)
             }

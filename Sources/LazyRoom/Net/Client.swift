@@ -10,6 +10,8 @@ final class RoomClient {
     var onSnapshot: (([(UInt32, Pose)]) -> Void)?
     var onProps: (([(UInt32, SIMD3<Float>)]) -> Void)?
     var onDrones: (([(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) -> Void)?
+    var onLurkers: (([(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) -> Void)?
+    var onPool: (((item: UInt32, balls: [(id: Int, pos: SIMD3<Float>, on: Bool, escaped: Bool)])) -> Void)?
     var onDisconnect: ((String?) -> Void)?
 
     private var conn: FramedConnection?
@@ -40,6 +42,11 @@ final class RoomClient {
             case .drones:
                 let entries = Wire.readDrones(data)
                 DispatchQueue.main.async { self.onDrones?(entries) }
+            case .lurkers:
+                let entries = Wire.readDrones(data)
+                DispatchQueue.main.async { self.onLurkers?(entries) }
+            case .pool:
+                if let p = Wire.readPool(data) { DispatchQueue.main.async { self.onPool?(p) } }
             case .pose:
                 break
             }
@@ -66,6 +73,8 @@ final class RoomClient {
         onSnapshot = nil
         onProps = nil
         onDrones = nil
+        onLurkers = nil
+        onPool = nil
         // Capture the connection itself: whoever called close() usually lets go of this
         // RoomClient right away, and a weak capture would then skip the close entirely,
         // leaving a ghost connection (and a ghost player) on the host.

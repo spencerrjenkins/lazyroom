@@ -35,7 +35,8 @@ struct InstanceBuckets {
 }
 
 enum SceneBuilder {
-    static func buildRoom(_ room: Room, selected: UInt32?, ceiling: Bool, into b: inout InstanceBuckets) {
+    /// - hidden: furniture not to draw (energy drinks someone already drank).
+    static func buildRoom(_ room: Room, selected: UInt32?, ceiling: Bool, hidden: Set<UInt32> = [], into b: inout InstanceBuckets) {
         let w = room.width, d = room.depth, h = kWallHeight
         b.add(.quad, S(w, 1, d), room.floorColor.v3)
         if ceiling {
@@ -59,14 +60,14 @@ enum SceneBuilder {
             b.add(.quad, base * T(0, 0.07, 0.006) * up * S(len, 1, 0.14), trim)
         }
 
-        for item in room.items {
+        for item in room.items where !hidden.contains(item.id) {
             appendItem(item, highlighted: item.id == selected, into: &b)
         }
     }
 
     /// Particle emitters for the room's effect furniture (rebuilt with the static geometry).
-    static func roomEffects(_ room: Room, into e: inout EmitterBuckets) {
-        for item in room.items { PropRender.appendEffects(item, into: &e) }
+    static func roomEffects(_ room: Room, hidden: Set<UInt32> = [], into e: inout EmitterBuckets) {
+        for item in room.items where !hidden.contains(item.id) { PropRender.appendEffects(item, into: &e) }
     }
 
     static func appendItem(_ item: RoomItem, highlighted: Bool, into b: inout InstanceBuckets) {
@@ -94,9 +95,36 @@ enum SceneBuilder {
 
     /// Avatars are rebuilt every animated frame; ~12 instances each.
     /// - held: the toy this avatar holds, drawn in its hand (nil in first person for yourself).
-    static func appendAvatar(_ a: AvatarState, now: Double, held: PropState?, into b: inout InstanceBuckets,
+    static func appendAvatar(_ a: AvatarState, now: Double, held: PropState?, ghost: Bool = false, into b0: inout InstanceBuckets,
                              shadows: inout [SIMD4<Float>], emitters: inout EmitterBuckets) {
-        let p = a.profile
+        var p = a.profile
+        if ghost {
+            // Caught in a chase: a pale see-you-later version of yourself.
+            func pale(_ c: RGB) -> RGB { RGB(0.55 + c.r * 0.3, 0.62 + c.g * 0.3, 0.72 + c.b * 0.28) }
+            p.bodyColor = pale(p.bodyColor); p.headColor = pale(p.headColor); p.hatColor = pale(p.hatColor)
+        }
+        var b = InstanceBuckets()
+        defer {
+            // Everything drawn for this avatar, squashed if crouching, leaning if sprinting.
+            let glow: Float = ghost ? 0.45 : 0
+            let pivot = a.pos
+            var adjust: M4 = .identity
+            if a.crouchAmount > 0.001 {
+                adjust = T(pivot) * S(1, 1 - 0.38 * a.crouchAmount, 1) * T(-pivot)
+            } else if a.sprinting && a.walking {
+                adjust = T(pivot) * .rotationY(a.yaw) * .rotationX(0.16) * .rotationY(-a.yaw) * T(-pivot)
+            }
+            for (i, list) in b.lists.enumerated() where !list.isEmpty {
+                for var inst in list {
+                    if a.crouchAmount > 0.001 || (a.sprinting && a.walking) {
+                        inst = InstanceData(adjust * inst.model, SIMD3(inst.color.x, inst.color.y, inst.color.z), glow: max(inst.color.w, glow))
+                    } else if ghost {
+                        inst.color.w = max(inst.color.w, glow)
+                    }
+                    b0.lists[i].append(inst)
+                }
+            }
+        }
         var bob: Float = 0
         var sway: Float = 0
         var lh = SIMD3<Float>(-0.4, 0.5, 0), rh = SIMD3<Float>(0.4, 0.5, 0)
@@ -111,8 +139,10 @@ enum SceneBuilder {
         case .wave:
             rh = SIMD3(0.42, 1.25 + 0.06 * sin(t * 14), 0.12 + 0.06 * sin(t * 14 + 1))
         case .jump:
+            // The jump itself is real now (pos.y): just throw the arms up.
             let u = min(t / 0.8, 1)
-            bob += 4 * u * (1 - u) * 0.7
+            let lift = 0.5 * sin(u * .pi)
+            lh = SIMD3(-0.42, 0.5 + lift, 0); rh = SIMD3(0.42, 0.5 + lift, 0)
         case .dance:
             let k = sin(t * 7)
             sway = k * 0.18
@@ -191,6 +221,6 @@ enum SceneBuilder {
             }
         }
 
-        shadows.append(SIMD4(a.pos.x, a.pos.z, 0.5 - bob * 0.4, 0.35))
+        shadows.append(SIMD4(a.pos.x, a.pos.z, max(0.2, 0.5 - (bob + a.pos.y) * 0.2), 0.35 * max(0.3, 1 - a.pos.y * 0.5)))
     }
 }

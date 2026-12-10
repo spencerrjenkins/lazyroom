@@ -12,41 +12,41 @@ final class RoomServer {
     var onReady: ((UInt16) -> Void)?       // main thread
     var onFailure: ((String) -> Void)?     // main thread
 
-    private var listener: NWListener?
-    private var rooms: [Room]
-    private var clients: [UInt32: Client] = [:]
-    private var nextID: UInt32 = 1
-    private var flushScheduled = false
-    private let decoder = JSONDecoder()
-    private var moving: [UInt32: SIMD3<Float>] = [:]   // toys in flight / rolling → velocity
+    var listener: NWListener?
+    var rooms: [Room]
+    var clients: [UInt32: Client] = [:]
+    var nextID: UInt32 = 1
+    var flushScheduled = false
+    let decoder = JSONDecoder()
+    var moving: [UInt32: SIMD3<Float>] = [:]   // toys in flight / rolling → velocity
     /// Where a toy was when it was nudged awake (not thrown). If it settles where it was,
     /// there's nothing to tell anyone.
-    private var wokeAt: [UInt32: SIMD3<Float>] = [:]
+    var wokeAt: [UInt32: SIMD3<Float>] = [:]
     /// Furniture ids deleted this session. Someone still dragging a piece when another person
     /// deletes it sends one more update; that must not bring it back (ids are random, never reused).
-    private var deletedItems = Set<UInt32>()
-    private var deletedOrder: [UInt32] = []
+    var deletedItems = Set<UInt32>()
+    var deletedOrder: [UInt32] = []
 
-    private func rememberDeleted(_ id: UInt32) {
+    func rememberDeleted(_ id: UInt32) {
         guard deletedItems.insert(id).inserted else { return }
         deletedOrder.append(id)
         if deletedOrder.count > 5000 { deletedItems.remove(deletedOrder.removeFirst()) }
     }
-    private var physicsScheduled = false
+    var physicsScheduled = false
 
     // Maze races, one per room at most.
-    private struct RaceState {
+    struct RaceState {
         var race: MazeRace
         var phaseEnd: Double
         var startTime: Double = 0
         var endTime: Double = 0
         var token: Int
     }
-    private var races: [UInt32: RaceState] = [:]
-    private var raceToken = 0
+    var races: [UInt32: RaceState] = [:]
+    var raceToken = 0
 
     // Drones (from the drone launcher). Simulated here, like toys.
-    private struct Drone {
+    struct Drone {
         let id: UInt32
         let room: UInt32
         let owner: UInt32
@@ -56,15 +56,30 @@ final class RoomServer {
         var cooldown: Float      // seconds until it can bump someone again
         var stuck: Float = 0     // time spent pushing against a wall
     }
-    private var drones: [UInt32: Drone] = [:]
-    private var nextDroneID: UInt32 = 1
-    private var lastFire: [UInt32: Double] = [:]
-    private static let droneLife: Double = 25
-    private static let maxDronesPerRoom = 10
+    var drones: [UInt32: Drone] = [:]
+    var nextDroneID: UInt32 = 1
+    var lastFire: [UInt32: Double] = [:]
+    static let droneLife: Double = 25
+    static let maxDronesPerRoom = 10
+    /// Settings → Experimental. The wire format still tops out at 65 535 drones per room.
+    var options = HouseOptions.load()
 
-    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    // Feature state (the code lives in Server+*.swift).
+    var soloRunners: [UInt32: Set<UInt32>] = [:]    // room → players on a timed solo run
+    var arcadeTables: [UInt32: ArcadeHostTable] = [:]
+    var nextArcadeID: UInt32 = 1
+    var poolGames: [UInt32: PoolGame] = [:]         // by table (furniture id)
+    var poolRooms: [UInt32: UInt32] = [:]           // table → room
+    var poolFrameSkip = false
+    var stoves: [UInt32: StoveHostState] = [:]
+    var baskets: [UInt32: [Ingredient]] = [:]
+    var splats: [(room: UInt32, prop: UInt32, target: UInt32)] = []
+    var chases: [UInt32: ChaseHostState] = [:]      // room → the round being played
+    var hostRNG = SplitMix64(seed: UInt64.random(in: 1...UInt64.max))
 
-    private final class Client {
+    var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    final class Client {
         let id: UInt32
         let conn: FramedConnection
         var info: PeerInfo?
@@ -93,17 +108,17 @@ final class RoomServer {
     }
 
     // Security
-    private let code: String
-    private var pw: SymmetricKey?
-    private let salt = randomBytes(16)
-    private var perAddress: [String: Int] = [:]          // open connections per remote address
-    private var failures: [String: [Double]] = [:]       // recent failed handshakes per address
-    private var lockedUntil: [String: Double] = [:]
-    private static let maxConnections = 24
-    private static let maxPerAddress = 4
-    private static let maxFailures = 5                   // within failureWindow → locked out
-    private static let failureWindow: Double = 600
-    private static let lockout: Double = 600
+    let code: String
+    var pw: SymmetricKey?
+    let salt = randomBytes(16)
+    var perAddress: [String: Int] = [:]          // open connections per remote address
+    var failures: [String: [Double]] = [:]       // recent failed handshakes per address
+    var lockedUntil: [String: Double] = [:]
+    static let maxConnections = 24
+    static let maxPerAddress = 4
+    static let maxFailures = 5                   // within failureWindow → locked out
+    static let failureWindow: Double = 600
+    static let lockout: Double = 600
 
     /// - code: the house code (normalized); joiners must know it.
     init(houseName: String, rooms: [Room], code: String) {
@@ -112,7 +127,7 @@ final class RoomServer {
         while name.utf8.count > 63 { name.removeLast() }
         self.houseName = name.isEmpty ? "LazyRoom" : name
         self.code = code
-        let clean = rooms.prefix(kMaxRooms).map { $0.sanitized() }
+        let clean = rooms.prefix(kMaxRooms).map { $0.sanitized().addingMissingStove() }
         self.rooms = clean.isEmpty ? Room.defaultHouse() : Array(clean)
     }
 
@@ -134,7 +149,7 @@ final class RoomServer {
         }
     }
 
-    private func listen(on port: UInt16, fallback: Bool) {
+    func listen(on port: UInt16, fallback: Bool) {
         let l: NWListener
         do {
             let params = Wire.parameters()
@@ -163,13 +178,13 @@ final class RoomServer {
         l.start(queue: queue)
     }
 
-    private func fail(_ msg: String) {
+    func fail(_ msg: String) {
         DispatchQueue.main.async { self.onFailure?(msg) }
     }
 
     // MARK: Connections
 
-    private func accept(_ nw: NWConnection) {
+    func accept(_ nw: NWConnection) {
         guard let pw else { nw.cancel(); return }
         // Only this Mac and machines on our own Wi-Fi/Ethernet subnets. Anything routed in
         // from elsewhere (VPN, the internet via port forwarding, other subnets) is cut off
@@ -200,7 +215,7 @@ final class RoomServer {
         fc.start()
     }
 
-    private func drop(_ id: UInt32) {
+    func drop(_ id: UInt32) {
         guard let c = clients.removeValue(forKey: id) else { return }
         perAddress[c.address, default: 1] -= 1
         if perAddress[c.address] == 0 { perAddress[c.address] = nil }
@@ -219,12 +234,13 @@ final class RoomServer {
         leaveRaces(id)
         removeDrones { $0.owner == id }
         lastFire[id] = nil
+        forgetPlayer(id)
         if c.info != nil { broadcast(.peerLeft(id)) }
     }
 
     // MARK: Messages
 
-    private func handle(_ c: Client, _ kind: FrameKind, _ data: Data) {
+    func handle(_ c: Client, _ kind: FrameKind, _ data: Data) {
         switch kind {
         case .pose:
             guard c.info != nil else { return }
@@ -255,13 +271,15 @@ final class RoomServer {
             case .setProfile: guard c.profiles.take() else { violation(c); return }
             case .createRoom, .deleteRoom: guard c.roomOps.take() else { violation(c); return }
             case .mazeSoloTime: guard c.records.take() else { violation(c); return }
-            case .updateRoom: guard c.settings.take() else { violation(c); return }
+            case .updateRoom, .setHouseOptions, .recallAllDrones, .soloRun, .catAction, .poolShoot, .poolRerack, .poolJoin, .poolLeave:
+                guard c.settings.take() else { violation(c); return }
+            case .arcadeCreate, .arcadeRematch: guard c.heavy.take() else { violation(c); return }
             case .regenMaze, .raceStart:
                 guard c.heavy.take() else { violation(c); return }
             default: break
             }
             handle(c, msg)
-        case .snapshot, .props, .drones:
+        case .snapshot, .props, .drones, .pool, .lurkers:
             break
         }
     }
@@ -269,14 +287,14 @@ final class RoomServer {
     /// Counts a dropped message. Someone who keeps flooding gets disconnected.
     /// Counts a dropped message; the count drains at 2 per second, so only a sustained
     /// flood disconnects (an excited honest player never accumulates 300 over a long evening).
-    private func violation(_ c: Client, weight: Int = 1) {
+    func violation(_ c: Client, weight: Int = 1) {
         let t = now
         c.violations = max(0, c.violations - (t - c.lastViolation) * 2) + Double(weight)
         c.lastViolation = t
         if c.violations > 300 { c.conn.close("flooding") }
     }
 
-    private func handle(_ c: Client, _ msg: ClientMsg) {
+    func handle(_ c: Client, _ msg: ClientMsg) {
         if c.info == nil {
             guard case let .hello(version, profile) = msg else { return }
             guard version == kProtocolVersion else {
@@ -289,6 +307,8 @@ final class RoomServer {
             c.info = info
             let peers = clients.values.compactMap { $0.info }
             send(.welcome(yourID: c.id, house: houseName, rooms: rooms, peers: peers), to: c)
+            send(.houseOptions(options), to: c)
+            sendFeatureState(to: c)
             broadcast(.peerUpserted(info), except: c.id)
             for rid in races.keys { send(.mazeRace(room: rid, race: raceSnapshot(rid)), to: c) }
             return
@@ -320,6 +340,11 @@ final class RoomServer {
             broadcast(.roomUpserted(r))   // the creator too: the host's cleaned-up copy is the real one
         case .updateRoom(let s):
             guard let i = rooms.firstIndex(where: { $0.id == s.id }) else { return }
+            guard editLock(i) != .running else {
+                // They already changed it on their side: put it back.
+                send(.roomSettings(rooms[i].settings), to: c)
+                return
+            }
             let before = rooms[i]
             rooms[i].apply(s)
             // Everyone, the sender too: when two people change a room at once, the host's order
@@ -337,9 +362,16 @@ final class RoomServer {
             wakeResting(inRoom: i)
         case .deleteRoom(let rid):
             guard rooms.count > 1, let i = rooms.firstIndex(where: { $0.id == rid }) else { return }
+            guard editLock(i) != .running else {
+                send(.notice("Not while someone's running this course."), to: c)
+                return
+            }
+            for it in rooms[i].items { forgetItem(it.id) }
             rooms.remove(at: i)
             if races.removeValue(forKey: rid) != nil { broadcast(.mazeRace(room: rid, race: nil)) }
             removeDrones { $0.room == rid }
+            endChase(rid)
+            soloRunners[rid] = nil
             broadcast(.roomRemoved(rid))   // the deleter too: their copy goes only when the host agrees
             // Anyone inside goes to the first room.
             // (move() also drops whatever they held and takes them out of races.)
@@ -351,6 +383,17 @@ final class RoomServer {
                 return
             }
             let it = rooms[i].clampedIntoRoom(item)
+            let existing = rooms[i].items.first { $0.id == it.id }
+            if editLock(i) != .none {
+                // Mazes and arenas, or a course being run: the only change allowed is flipping an
+                // effect on or off. Everything else is put back the way it was on the sender's Mac.
+                var same = existing
+                same?.on = it.on
+                guard let existing, existing.kind.clickToggles, same == it else {
+                    if let existing { send(.itemUpserted(room: rid, item: existing), to: c) } else { send(.itemRemoved(room: rid, item: it.id), to: c) }
+                    return
+                }
+            }
             if let j = rooms[i].items.firstIndex(where: { $0.id == it.id }) {
                 rooms[i].items[j] = it
             } else {
@@ -365,7 +408,12 @@ final class RoomServer {
             wakeResting(inRoom: i)
         case .removeItem(let rid, let itemID):
             guard let i = rooms.firstIndex(where: { $0.id == rid }) else { return }
+            if editLock(i) != .none {
+                if let existing = rooms[i].items.first(where: { $0.id == itemID }) { send(.itemUpserted(room: rid, item: existing), to: c) }
+                return
+            }
             if rooms[i].items.contains(where: { $0.id == itemID }) { rememberDeleted(itemID) }
+            forgetItem(itemID)
             rooms[i].items.removeAll { $0.id == itemID }
             broadcast(.itemRemoved(room: rid, item: itemID), except: c.id)
             wakeResting(inRoom: i)   // anything that was on it falls
@@ -373,7 +421,7 @@ final class RoomServer {
         // ---- Toys
         case let .spawnProp(rid, prop):
             guard let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].props.count < kMaxPropsPerRoom,
-                  findProp(prop.id) == nil else { return }
+                  findProp(prop.id) == nil, editLock(ri) == .none, prop.kind != .dish else { return }
             var p = prop
             p.holder = 0
             p = p.sanitized(in: rooms[ri])
@@ -382,7 +430,7 @@ final class RoomServer {
             broadcast(.propUpserted(room: rid, prop: p))
             schedulePhysics()
         case let .removeProp(rid, pid):
-            guard let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].props.contains(where: { $0.id == pid }) else { return }
+            guard let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].props.contains(where: { $0.id == pid }), editLock(ri) == .none else { return }
             rooms[ri].props.removeAll { $0.id == pid }
             moving[pid] = nil
             broadcast(.propRemoved(room: rid, prop: pid))
@@ -425,6 +473,13 @@ final class RoomServer {
                 launch(ri, pi, from: head - [0, 0.7, 0] + fwd * 0.4, velocity: fwd * 4 + SIMD3(0, 1.5, 0))
             case .droneLauncher:
                 removeDrones { $0.owner == c.id }   // recall: all your drones power down
+            case .dish:
+                // Eaten: everyone sees who enjoyed (or regretted) it, then the plate's gone.
+                let rid = rooms[ri].id
+                broadcast(.propEvent(room: rid, prop: pid, event: "eat"))
+                rooms[ri].props.remove(at: pi)
+                moving[pid] = nil
+                broadcast(.propRemoved(room: rid, prop: pid))
             }
 
         // ---- Mazes
@@ -432,7 +487,7 @@ final class RoomServer {
             // A finished race (results on screen) doesn't block a new one.
             if races[rid]?.race.phase == .done { cancelRace(rid) }
             guard c.info!.roomID == rid, races[rid] == nil,
-                  let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].hasCourse else { return }
+                  let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].hasCourse || rooms[ri].arena != nil else { return }
             raceToken += 1
             let race = MazeRace(phase: .lobby, organizer: c.id, organizerName: c.info!.profile.name, participants: [c.id],
                                 finishers: [], remaining: kRaceLobbySeconds, elapsed: 0)
@@ -461,14 +516,24 @@ final class RoomServer {
             addRecord(ri, MazeRecord(name: c.info!.profile.name, seconds: seconds, race: false))
         case let .regenMaze(rid, size):
             if races[rid]?.race.phase == .done { cancelRace(rid) }
-            guard races[rid] == nil, let ms = MazeSize(rawValue: size),
-                  let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].maze != nil else { return }
+            guard races[rid] == nil, let ri = rooms.firstIndex(where: { $0.id == rid }), rooms[ri].isChallenge else { return }
+            if soloRunners[rid]?.contains(where: { $0 != c.id }) == true {
+                send(.notice("Someone is on a timed run in here. Wait for them to finish."), to: c)
+                return
+            }
             let old = rooms[ri]
-            var fresh = MazeGenerator.makeRoom(id: rid, name: old.name, size: ms)
+            var fresh: Room
+            if old.arena != nil {
+                guard let az = ArenaSize(rawValue: size) else { return }
+                fresh = ArenaGenerator.makeRoom(id: rid, name: old.name, size: az)
+            } else {
+                guard let ms = MazeSize(rawValue: size) else { return }
+                fresh = MazeGenerator.makeRoom(id: rid, name: old.name, size: ms)
+            }
             fresh.wallColor = old.wallColor
             fresh.floorColor = old.floorColor
             for p in old.props { moving[p.id] = nil }
-            for it in old.items { rememberDeleted(it.id) }   // a late drag of an old wall can't come back
+            for it in old.items { rememberDeleted(it.id); forgetItem(it.id) }   // a late drag of an old wall can't come back
             rooms[ri] = fresh.sanitized()
             removeDrones { $0.room == rid }
             for other in clients.values where other.info?.roomID == rid { other.info!.pose = spawnPose(in: rooms[ri]) }
@@ -490,7 +555,8 @@ final class RoomServer {
             d = d.x.isFinite && d.y.isFinite && d.z.isFinite && simd_length(d) > 1e-3 ? simd_normalize(d) : fwd
             let rid = rooms[ri].id
             let inRoom = drones.values.filter { $0.room == rid }.sorted { $0.born < $1.born }
-            if inRoom.count >= Self.maxDronesPerRoom { removeDrone(inRoom[0].id, popped: true) }
+            // Without the limit, the only ceiling left is what a drone frame can carry.
+            if inRoom.count >= (options.unlimitedDrones ? 65_535 : Self.maxDronesPerRoom) { removeDrone(inRoom[0].id, popped: true) }
             let drone = Drone(id: nextDroneID, room: rid, owner: c.id, pos: o, vel: d * 7, born: t, cooldown: 0.5)
             nextDroneID &+= 1
             drones[drone.id] = drone
@@ -501,14 +567,18 @@ final class RoomServer {
             let p = c.info!.pose
             guard simd_distance(d.pos, SIMD3(p.x, p.y + 1.2, p.z)) < 4.5 else { return }
             removeDrone(id, popped: true)
+
+        default:
+            handleFeature(c, msg)
         }
     }
 
     // MARK: Rooms
 
     /// Moves a client into another room, at its spawn point (the start pad in mazes).
-    private func move(_ c: Client, to ri: Int) {
+    func move(_ c: Client, to ri: Int) {
         releaseHeld(by: c)
+        leftRoom(c)
         leaveRaces(c.id)
         c.info!.roomID = rooms[ri].id
         c.info!.pose = spawnPose(in: rooms[ri])
@@ -526,18 +596,18 @@ final class RoomServer {
 
     // MARK: Races
 
-    private func nearGoal(_ c: Client, _ room: Room) -> Bool {
+    func nearGoal(_ c: Client, _ room: Room) -> Bool {
         guard let g = room.mazeGoal, let p = c.info?.pose else { return false }
         // Generous: the pose we have can be up to ~80 ms old.
         return simd_distance(SIMD2(p.x, p.z), SIMD2(g.x, g.z)) < 2.0
     }
 
-    private func addRecord(_ ri: Int, _ r: MazeRecord) {
+    func addRecord(_ ri: Int, _ r: MazeRecord) {
         rooms[ri].addRecord(r)
         broadcast(.mazeRecords(room: rooms[ri].id, records: rooms[ri].records))
     }
 
-    private func raceSnapshot(_ rid: UInt32) -> MazeRace? {
+    func raceSnapshot(_ rid: UInt32) -> MazeRace? {
         guard let st = races[rid] else { return nil }
         var r = st.race
         let t = now
@@ -550,18 +620,18 @@ final class RoomServer {
         return r
     }
 
-    private func broadcastRace(_ rid: UInt32) {
+    func broadcastRace(_ rid: UInt32) {
         broadcast(.mazeRace(room: rid, race: raceSnapshot(rid)))
     }
 
-    private func scheduleRacePhase(_ rid: UInt32) {
+    func scheduleRacePhase(_ rid: UInt32) {
         guard let st = races[rid] else { return }
         let token = st.token
         queue.asyncAfter(deadline: .now() + max(0, st.phaseEnd - now)) { [weak self] in self?.advanceRace(rid, token: token) }
     }
 
     /// lobby → countdown → running → done → (gone)
-    private func advanceRace(_ rid: UInt32, token: Int) {
+    func advanceRace(_ rid: UInt32, token: Int) {
         guard var st = races[rid], st.token == token else { return }   // a stale timer
         let t = now
         raceToken += 1
@@ -577,10 +647,15 @@ final class RoomServer {
             st.race.phase = .running
             st.startTime = t
             st.phaseEnd = t + kRaceMaxSeconds
+            if rooms.first(where: { $0.id == rid })?.arena != nil { races[rid] = st; beginChase(rid) }
         case .running:
+            races[rid] = st
+            survivorsFinish(rid)     // arena: whoever's left when the clock runs out made it
+            st = races[rid] ?? st
             st.race.phase = .done
             st.endTime = t
             st.phaseEnd = t + kRaceResultsSeconds
+            endChase(rid)
         case .done:
             cancelRace(rid)
             return
@@ -590,7 +665,7 @@ final class RoomServer {
         scheduleRacePhase(rid)
     }
 
-    private func endRace(_ rid: UInt32) {
+    func endRace(_ rid: UInt32) {
         guard var st = races[rid], st.race.phase == .running else { return }
         raceToken += 1
         st.token = raceToken
@@ -598,17 +673,19 @@ final class RoomServer {
         st.endTime = now
         st.phaseEnd = st.endTime + kRaceResultsSeconds
         races[rid] = st
+        endChase(rid)
         broadcastRace(rid)
         scheduleRacePhase(rid)
     }
 
-    private func cancelRace(_ rid: UInt32) {
+    func cancelRace(_ rid: UInt32) {
         guard races.removeValue(forKey: rid) != nil else { return }
+        endChase(rid)
         broadcast(.mazeRace(room: rid, race: nil))
     }
 
     /// Someone left (the room or the house): take them out of any race.
-    private func leaveRaces(_ id: UInt32) {
+    func leaveRaces(_ id: UInt32) {
         for (rid, st) in races where st.race.participants.contains(id) {
             races[rid]!.race.participants.removeAll { $0 == id }
             let r = races[rid]!.race
@@ -626,19 +703,19 @@ final class RoomServer {
 
     // MARK: Drones
 
-    private func removeDrone(_ id: UInt32, popped: Bool) {
+    func removeDrone(_ id: UInt32, popped: Bool) {
         guard let d = drones.removeValue(forKey: id) else { return }
         broadcast(.droneRemoved(room: d.room, drone: id, popped: popped))
     }
 
-    private func removeDrones(where pred: (Drone) -> Bool) {
+    func removeDrones(where pred: (Drone) -> Bool) {
         for d in drones.values where pred(d) { removeDrone(d.id, popped: true) }
     }
 
     /// Drones chase the nearest person who isn't their owner (or the owner, once
     /// they've been flying a while with nobody else around), buzz around obstacles,
     /// climb over walls they get stuck on, and bounce off whoever they bump.
-    private func stepDrone(_ d: inout Drone, _ dt: Float, room: Room, time t: Double) -> (target: UInt32, dir: SIMD3<Float>)? {
+    func stepDrone(_ d: inout Drone, _ dt: Float, room: Room, time t: Double) -> (target: UInt32, dir: SIMD3<Float>)? {
         let age = Float(t - d.born)
         d.cooldown -= dt
         var best: (id: UInt32, point: SIMD3<Float>, dist: Float)?
@@ -695,14 +772,14 @@ final class RoomServer {
 
     // MARK: Toys
 
-    private func findProp(_ id: UInt32) -> (Int, Int)? {
+    func findProp(_ id: UInt32) -> (Int, Int)? {
         for (ri, r) in rooms.enumerated() {
             if let pi = r.props.firstIndex(where: { $0.id == id }) { return (ri, pi) }
         }
         return nil
     }
 
-    private func launch(_ ri: Int, _ pi: Int, from o: SIMD3<Float>, velocity v: SIMD3<Float>) {
+    func launch(_ ri: Int, _ pi: Int, from o: SIMD3<Float>, velocity v: SIMD3<Float>) {
         rooms[ri].props[pi].holder = 0
         rooms[ri].props[pi].pos = o
         rooms[ri].props[pi] = rooms[ri].props[pi].sanitized(in: rooms[ri])
@@ -713,7 +790,7 @@ final class RoomServer {
     }
 
     /// Drops whatever a client is holding in front of them (they left, changed rooms, grabbed something else).
-    private func releaseHeld(by c: Client) {
+    func releaseHeld(by c: Client) {
         guard let info = c.info else { return }
         let fwd = SIMD3<Float>(sin(info.pose.yaw), 0, cos(info.pose.yaw))
         for ri in rooms.indices {
@@ -724,7 +801,7 @@ final class RoomServer {
     }
 
     /// Walking into a resting toy starts simulating it, so the physics step can kick it.
-    private func wakeTouchedProps(by c: Client) {
+    func wakeTouchedProps(by c: Client) {
         guard let info = c.info, let ri = rooms.firstIndex(where: { $0.id == info.roomID }) else { return }
         var woke = false
         let walking = simd_length(c.walkVelocity) > 0.05
@@ -734,7 +811,7 @@ final class RoomServer {
             // when someone actually walks into it (or lands right on top of it), or every pose
             // from a person standing next to it would wake it again.
             let reach = p.kind.phys.radius + 0.3
-            if p.pos.y < 1.8 && (d < reach - 0.15 || (walking && d < reach - 0.005)) {
+            if p.pos.y < info.pose.y + 1.8 && p.pos.y > info.pose.y - p.kind.phys.radius && (d < reach - 0.15 || (walking && d < reach - 0.005)) {
                 moving[p.id] = .zero
                 wokeAt[p.id] = p.pos
                 woke = true
@@ -745,7 +822,7 @@ final class RoomServer {
 
     /// After furniture changes: resting toys that may have lost their support (or now overlap
     /// something) get simulated again. Quietly: if they don't move, nothing is sent.
-    private func wakeResting(inRoom ri: Int) {
+    func wakeResting(inRoom ri: Int) {
         var woke = false
         for p in rooms[ri].props where p.holder == 0 && moving[p.id] == nil {
             moving[p.id] = .zero
@@ -756,17 +833,17 @@ final class RoomServer {
     }
 
     /// Runs only while something is moving: 60 Hz physics, 30 Hz position broadcasts.
-    private func schedulePhysics() {
-        guard !physicsScheduled, !moving.isEmpty || !drones.isEmpty else { return }
+    func schedulePhysics() {
+        guard !physicsScheduled, !moving.isEmpty || !drones.isEmpty || poolActive || !chases.isEmpty else { return }
         physicsScheduled = true
         queue.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in self?.physicsTick() }
     }
 
     /// Solid furniture boxes per room, built once per physics tick (a large maze has ~480 pieces,
     /// and looking each one up in the catalog on every toy substep added up to millions a second).
-    private var tickBoxes: [UInt32: [(lo: SIMD3<Float>, hi: SIMD3<Float>)]] = [:]
+    var tickBoxes: [UInt32: [(lo: SIMD3<Float>, hi: SIMD3<Float>)]] = [:]
 
-    private func solidBoxes(_ room: Room) -> [(lo: SIMD3<Float>, hi: SIMD3<Float>)] {
+    func solidBoxes(_ room: Room) -> [(lo: SIMD3<Float>, hi: SIMD3<Float>)] {
         if let b = tickBoxes[room.id] { return b }
         let b = room.items.filter { $0.kind.spec.solid }.map(\.aabb)
         tickBoxes[room.id] = b
@@ -801,7 +878,7 @@ final class RoomServer {
         }
     }
 
-    private func physicsTick() {
+    func physicsTick() {
         physicsScheduled = false
         tickBoxes.removeAll(keepingCapacity: true)   // furniture may have changed since last tick
         var updates: [UInt32: [(UInt32, SIMD3<Float>)]] = [:]
@@ -837,7 +914,7 @@ final class RoomServer {
             var byRoom: [UInt32: [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]] = [:]
             for id in Array(drones.keys) {
                 guard var d = drones[id] else { continue }
-                guard t - d.born < Self.droneLife, let room = rooms.first(where: { $0.id == d.room }) else { removeDrone(id, popped: true); continue }
+                guard options.unlimitedDrones || t - d.born < Self.droneLife, let room = rooms.first(where: { $0.id == d.room }) else { removeDrone(id, popped: true); continue }
                 for _ in 0..<2 {
                     if let hit = stepDrone(&d, 1.0 / 60, room: room, time: t) {
                         broadcast(.droneBump(room: d.room, target: hit.target, from: d.owner, dir: hit.dir))
@@ -851,13 +928,16 @@ final class RoomServer {
                 for c in clients.values where c.info?.roomID == rid { c.conn.send(f) }
             }
         }
+        tickPool()
+        tickChases()
+        resolveSplats()
         schedulePhysics()
     }
 
     /// One physics step for a free toy. Returns true once it has come to rest.
     /// Fast toys are moved in several smaller steps, so they can't pass through thin maze
     /// walls or end up inside furniture.
-    private func step(_ p: inout Prop, _ v: inout SIMD3<Float>, _ dt: Float, room: Room) -> Bool {
+    func step(_ p: inout Prop, _ v: inout SIMD3<Float>, _ dt: Float, room: Room) -> Bool {
         let r = p.kind.phys.radius
         let n = max(1, min(10, Int((simd_length(v) * dt / (r * 0.8)).rounded(.up))))
         var resting = false
@@ -865,9 +945,9 @@ final class RoomServer {
         return resting
     }
 
-    private static let maxToySpeed: Float = 20
+    static let maxToySpeed: Float = 20
 
-    private func substep(_ p: inout Prop, _ v: inout SIMD3<Float>, _ dt: Float, room: Room) -> Bool {
+    func substep(_ p: inout Prop, _ v: inout SIMD3<Float>, _ dt: Float, room: Room) -> Bool {
         let ph = p.kind.phys
         let r = ph.radius
         if ph.buoyancy > 0 { v.y += ph.buoyancy * dt } else { v.y -= ph.gravity * dt }
@@ -884,7 +964,11 @@ final class RoomServer {
             var d = SIMD2(p.pos.x, p.pos.z) - a
             let dist = simd_length(d)
             let reach = r + 0.3
-            guard dist < reach, p.pos.y < info.pose.y + 1.75 + r else { continue }
+            guard dist < reach, p.pos.y < info.pose.y + 1.75 + r, p.pos.y > info.pose.y - r else { continue }
+            // A flung plate of food ends where it lands.
+            if p.kind == .dish, simd_length(v) > 3.5, !splats.contains(where: { $0.prop == p.id }) {
+                splats.append((room.id, p.id, c.id))
+            }
             d = dist > 1e-4 ? d / dist : SIMD2(1, 0)
             p.pos.x = a.x + d.x * reach
             p.pos.z = a.y + d.y * reach
@@ -990,7 +1074,7 @@ final class RoomServer {
         return supported && simd_length(v) < 0.06
     }
 
-    private func spawnPose(in room: Room) -> Pose {
+    func spawnPose(in room: Room) -> Pose {
         let p = room.spawnPoint()
         // On a start pad, face into the maze; elsewhere, any direction.
         let yaw = room.mazeStart.map { $0.angle } ?? Float.random(in: -.pi ... .pi)
@@ -1001,13 +1085,13 @@ final class RoomServer {
 
     /// Coalesces pose updates: at most one snapshot per room every 30 ms, and
     /// nothing at all (no timer) while nobody moves.
-    private func scheduleFlush() {
+    func scheduleFlush() {
         guard !flushScheduled else { return }
         flushScheduled = true
         queue.asyncAfter(deadline: .now() + .milliseconds(30)) { [weak self] in self?.flush() }
     }
 
-    private func flush() {
+    func flush() {
         flushScheduled = false
         var byRoom: [UInt32: [(UInt32, Pose)]] = [:]
         for c in clients.values where c.dirty {
@@ -1026,11 +1110,11 @@ final class RoomServer {
 
     // MARK: Sending
 
-    private func send(_ msg: ServerMsg, to c: Client) {
+    func send(_ msg: ServerMsg, to c: Client) {
         if let f = Wire.json(msg) { c.conn.send(f) }
     }
 
-    private func broadcast(_ msg: ServerMsg, except: UInt32? = nil) {
+    func broadcast(_ msg: ServerMsg, except: UInt32? = nil) {
         guard let f = Wire.json(msg) else { return }   // encode once, send to all
         for c in clients.values where c.info != nil && c.id != except { c.conn.send(f) }
     }

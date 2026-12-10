@@ -19,6 +19,7 @@ final class LabelFactory {
     private let device: MTLDevice
     private let pointsPerMeter: CGFloat = 100
     private let pixelsPerPoint: CGFloat = 2
+    private var faces: [Int: LabelTexture] = [:]
 
     init(device: MTLDevice) { self.device = device }
 
@@ -50,6 +51,25 @@ final class LabelFactory {
             .paragraphStyle: p,
         ])
         return render(s, maxWidth: 210, fill: NSColor(white: 1, alpha: 0.96), stroke: NSColor(white: 0, alpha: 0.15), tail: true)
+    }
+
+    /// A lurker's face, drawn once per face and kept.
+    func lurkerFace(_ face: Int) -> LabelTexture? {
+        if let l = faces[face] { return l }
+        guard let img = LurkerArt.image(face), let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let n = img.width
+        guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
+        guard let data = ctx.data else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: n, height: n, mipmapped: true)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(region: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0, withBytes: data, bytesPerRow: n * 4)
+        let l = LabelTexture(texture: tex, size: SIMD2(2.1, 2.1))
+        faces[face] = l
+        return l
     }
 
     private func render(_ text: NSAttributedString, maxWidth: CGFloat, fill: NSColor, stroke: NSColor?, tail: Bool) -> LabelTexture? {

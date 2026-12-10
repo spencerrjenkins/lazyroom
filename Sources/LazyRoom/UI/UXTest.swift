@@ -299,6 +299,8 @@ enum UXTest {
             toyAction(p)
         case 62..<66:
             raceAction(p)
+        case 66..<70 where chance(0.8):
+            featureAction(p)
         case 66..<69:
             let t = pick(weirdText); g.sendChat(t); p.did("chat \(t.prefix(20).debugDescription)")
         case 69..<71:
@@ -388,6 +390,88 @@ enum UXTest {
             else if let prop = g.currentRoom?.props.randomElement(using: &rng) { g.selectedPropID = prop.id; g.removeSelectedProp(); p.did("remove toy") }
         default:
             if chance(0.15) { g.removeAllProps(); p.did("removeAllProps") }
+        }
+    }
+
+    /// Everything new, at the worst possible moments.
+    static func featureAction(_ p: Player) {
+        let g = p.game
+        switch Int.random(in: 0..<30, using: &rng) {
+        case 0: g.jump(); p.did("jump")
+        case 1: g.ctrlHeld.toggle(); p.did("ctrl → \(g.ctrlHeld)")
+        case 2: g.shiftHeld.toggle(); p.did("shift → \(g.shiftHeld)")
+        case 3: g.keyPressed(Key.w); g.keyReleased(Key.w); g.keyPressed(Key.w); p.did("double-tap W")
+        case 4: g.forgetHeldKeys(); p.did("interruption")
+        case 5: g.useKey(); p.did("E")
+        case 6: g.panel = pick([GamePanel.computer, .kitchen]); p.did("open panel")
+        case 7: g.panel = nil; p.did("close panel")
+        case 8: g.arcadeStart(pick(ArcadeKind.allCases), cpu: chance(0.5), invite: g.peers.keys.randomElement(using: &rng)); p.did("arcade start")
+        case 9:
+            if let t = g.arcadeTables.keys.randomElement(using: &rng) {
+                if chance(0.6) { g.arcadeJoin(t); p.did("arcade join") } else { g.arcadeWatch(t); p.did("arcade watch") }
+            }
+        case 10, 11:
+            if let t = g.arcadeViews.keys.randomElement(using: &rng), let s = g.arcadeViews[t]?.state {
+                let m = ArcadeRules.legalMoves(s).randomElement(using: &rng) ?? ArcadeMove(a: Int.random(in: -5...200, using: &rng))
+                g.client?.send(.arcadeMove(t, m)); p.did("arcade move")
+            }
+        case 12: if let t = g.arcadeViews.keys.randomElement(using: &rng) { g.client?.send(.arcadeResign(t)); p.did("resign") }
+        case 13: if let t = g.arcadeViews.keys.randomElement(using: &rng) { g.client?.send(.arcadeRematch(t)); p.did("rematch") }
+        case 14: if let t = g.arcadeTables.keys.randomElement(using: &rng) { g.client?.send(.arcadeLeave(t)); p.did("arcade leave") }
+        case 15, 16:
+            if let t = g.currentRoom.flatMap({ g.poolTables($0).randomElement(using: &rng) }) { g.openPool(t.id); p.did("open pool") }
+            else if let den = g.rooms.first(where: { $0.items.contains { $0.kind == .poolTable } }) { g.switchRoom(den.id); p.did("to pool room") }
+        case 17: g.closePool(); p.did("close pool")
+        case 18, 19:
+            if g.poolAiming != nil {
+                g.poolLook(dx: Float.random(in: -400...400, using: &rng), dy: Float.random(in: -200...200, using: &rng))
+                g.poolChargeBegin(viaMouse: chance(0.5))
+                g.poolAim.elevation = chance(0.2) ? PoolTable.maxElevation : 0
+                g.poolAim.chargeStart -= Double.random(in: 0...1.5, using: &rng)
+                if chance(0.8) { g.poolChargeEnd() } else { g.poolChargeCancel() }
+                p.did("pool shot")
+            }
+        case 20:
+            if let i = g.poolAiming { g.poolRerack(); _ = i; p.did("rerack") }
+        case 21:
+            let ing = pick(Ingredient.allCases)
+            switch Int.random(in: 0..<4, using: &rng) {
+            case 0: g.client?.send(.cookTake(ing))
+            case 1: g.client?.send(.cookChop(ing))
+            case 2: g.client?.send(.cookDiscard(ing))
+            default: if let st = g.currentRoom?.items.first(where: { $0.kind == .stove }) { g.client?.send(.cookAdd(stove: st.id, ing)) }
+            }
+            p.did("cook \(ing)")
+        case 22:
+            if let st = g.currentRoom?.items.first(where: { $0.kind == .stove }) {
+                g.client?.send(pick([ClientMsg.cookStart(stove: st.id), .cookServe(stove: st.id), .cookEmpty(stove: st.id)])); p.did("stove")
+            } else if let k = g.rooms.first(where: { $0.items.contains { $0.kind == .stove } }) { g.switchRoom(k.id); p.did("to kitchen") }
+        case 23:
+            var prof = g.profile
+            if prof.cat == nil {
+                prof.cat = CatProfile()
+                prof.cat?.name = pick(weirdText)
+                prof.cat?.pattern = pick(CatPattern.allCases)
+                prof.cat?.accessory = pick(CatAccessory.allCases)
+                prof.cat?.personality = pick(CatPersonality.allCases)
+                prof.cat?.size = pick([Float.nan, 0, 1, 9e9])
+            } else if chance(0.3) { prof.cat = nil }
+            g.saveProfile(prof); p.did("cat profile")
+        case 24: g.meow(); p.did("meow")
+        case 25: if let o = g.cats.keys.randomElement(using: &rng) { g.client?.send(.catAction(owner: o, action: "pet")); p.did("pet cat") }
+        case 26:
+            if let a = g.rooms.first(where: { $0.arena != nil }) {
+                if g.currentRoomID != a.id { g.switchRoom(a.id); p.did("to arena") } else { g.startRace(); p.did("start chase") }
+            } else if g.rooms.count < kMaxRooms - 2 {
+                g.createRoom(name: "Arena", template: .arena, mazeSize: .small, arenaSize: pick(ArenaSize.allCases)); p.did("create arena")
+            }
+        case 27:
+            var o = g.houseOptions
+            o.unlimitedDrones.toggle()
+            g.setHouseOptions(o); p.did("unlimited drones → \(o.unlimitedDrones)")
+        case 28: g.recallAllDrones(); p.did("recall drones")
+        default:
+            if g.currentRoom?.arena != nil, chance(0.3) { g.newArena(pick(ArenaSize.allCases)); p.did("new arena") }
         }
     }
 

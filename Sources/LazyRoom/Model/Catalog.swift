@@ -40,7 +40,8 @@ struct FurnitureSpec {
 enum FurnitureKind: String, Codable, CaseIterable, Identifiable {
     case couch, armchair, beanbag, coffeeTable, diningTable, desk, chair, tv, lamp, plant, rug, bookshelf, bed, kitchenCounter, fridge
     case fogMachine, bubbleMachine, sparkFountain, confettiCannon, campfire
-    case arcadeCabinet
+    case arcadeCabinet, stove, poolTable
+    case lowWall, crawlWall, energyDrink
     case hedge, mazeShelf, crateWall, arcadeWall, mazePillar, mazeStart, mazeGoal, teleporter
 
     var id: String { rawValue }
@@ -53,6 +54,37 @@ enum FurnitureKind: String, Codable, CaseIterable, Identifiable {
         default: return false
         }
     }
+
+    /// Chase arena pieces: their own section of the editor.
+    var isArenaPiece: Bool { self == .lowWall || self == .crawlWall || self == .energyDrink }
+
+    /// Height of the surface you can land on. Backrests, monitors and the like don't count:
+    /// you stand on the seat or the desktop.
+    var walkTop: Float {
+        switch self {
+        case .couch, .armchair: return 0.56
+        case .beanbag: return 0.5
+        case .chair: return 0.52
+        case .desk: return 0.77
+        case .bed: return 0.66
+        case .crawlWall: return 2.3   // climbing over one isn't the point
+        default: return spec.height
+        }
+    }
+
+    /// What clicking it (or E next to it) opens.
+    var interaction: Interaction? {
+        switch self {
+        case .desk, .arcadeCabinet: return .computer
+        case .fridge: return .fridge
+        case .kitchenCounter: return .counter
+        case .stove: return .stove
+        case .poolTable: return .pool
+        default: return nil
+        }
+    }
+
+    enum Interaction { case computer, fridge, counter, stove, pool }
 
     /// Clicking switches it on/off. Pads you walk onto (teleporters, the goal) don't,
     /// or you'd switch them off by clicking where you want to go.
@@ -234,6 +266,53 @@ enum FurnitureCatalog {
                                               P(.sphere, [0.1, 1.0, 0.24], [0.05, 0.03, 0.05], .glow(0xFFE14D, 1)),
                                               P(.cube, [0, 1.7, 0.27], [0.66, 0.16, 0.05], .glow(0xFF5CD6, 0.9)),
                                           ])
+        d[.stove] = FurnitureSpec(label: "Stove", symbol: "oven", defaultColor: RGB(hex: 0xC9CDD2),
+                                  half: [0.45, 0.32], height: 0.93, solid: true, seats: [], seatHeight: 0, parts: [
+                                      P(.cube, [0, 0.44, 0], [0.9, 0.88, 0.62], .primary(1)),
+                                      P(.cube, [0, 0.9, 0], [0.92, 0.04, 0.64], .fixed(0x202024)),
+                                      P(.cylinder, [-0.22, 0.925, -0.14], [0.2, 0.012, 0.2], .fixed(0x3A3A40)),
+                                      P(.cylinder, [0.22, 0.925, -0.14], [0.2, 0.012, 0.2], .fixed(0x3A3A40)),
+                                      P(.cylinder, [-0.22, 0.925, 0.14], [0.2, 0.012, 0.2], .fixed(0x3A3A40)),
+                                      P(.cylinder, [0.22, 0.925, 0.14], [0.2, 0.012, 0.2], .fixed(0x3A3A40)),
+                                      P(.cube, [0, 0.42, 0.312], [0.66, 0.42, 0.012], .fixed(0x18181C)),
+                                      P(.cube, [0, 0.68, 0.33], [0.62, 0.03, 0.03], .fixed(0x88888E)),
+                                      P(.cylinder, [-0.28, 0.8, 0.32], [0.06, 0.03, 0.06], .fixed(0x2A2A2E)),
+                                      P(.cylinder, [-0.09, 0.8, 0.32], [0.06, 0.03, 0.06], .fixed(0x2A2A2E)),
+                                      P(.cylinder, [0.09, 0.8, 0.32], [0.06, 0.03, 0.06], .fixed(0x2A2A2E)),
+                                      P(.cylinder, [0.28, 0.8, 0.32], [0.06, 0.03, 0.06], .fixed(0x2A2A2E)),
+                                  ])
+        // The felt and everything on it line up with PoolTable's constants (local x is the long side).
+        var pool: [Part] = [
+            P(.cube, [0, 0.7, 0], [2.6, 0.2, 1.44], .primary(1)),
+            P(.cube, [0, kPoolFeltY - 0.01, 0], [PoolTable.halfX * 2 + 0.02, 0.02, PoolTable.halfZ * 2 + 0.02], .fixed(0x1E7A4C)),
+            P(.cube, [0, 0.85, -(PoolTable.halfZ + 0.08)], [2.56, 0.1, 0.16], .primary(1.14)),
+            P(.cube, [0, 0.85, PoolTable.halfZ + 0.08], [2.56, 0.1, 0.16], .primary(1.14)),
+            P(.cube, [-(PoolTable.halfX + 0.08), 0.85, 0], [0.16, 0.1, 1.44], .primary(1.14)),
+            P(.cube, [PoolTable.halfX + 0.08, 0.85, 0], [0.16, 0.1, 1.44], .primary(1.14)),
+        ]
+        for x: Float in [-1.16, 1.16] { for z: Float in [-0.6, 0.6] { pool.append(P(.cube, [x, 0.3, z], [0.14, 0.6, 0.14], .primary(0.75))) } }
+        for p in PoolTable.pockets { pool.append(P(.cylinder, [p.x, kPoolFeltY + 0.002, p.y], [0.19, 0.02, 0.19], .fixed(0x0A0A0C))) }
+        d[.poolTable] = FurnitureSpec(label: "Pool table", symbol: "8.circle.fill", defaultColor: RGB(hex: 0x6A3F24),
+                                      half: [1.3, 0.72], height: 0.9, solid: true, seats: [], seatHeight: 0, parts: pool)
+        // ---- Chase arena pieces.
+        d[.lowWall] = FurnitureSpec(label: "Low wall", symbol: "rectangle.fill", defaultColor: RGB(hex: 0x8D5A3A),
+                                    half: [0.62, 0.16], height: 0.72, solid: true, seats: [], seatHeight: 0, parts: [
+                                        P(.cube, [0, 0.35, 0], [1.24, 0.7, 0.32], .primary(1)),
+                                        P(.cube, [0, 0.71, 0], [1.28, 0.03, 0.36], .glow(0xFFB020, 0.7)),
+                                    ])
+        d[.crawlWall] = FurnitureSpec(label: "Crawl gap", symbol: "arrow.down.to.line", defaultColor: RGB(hex: 0x1E1B2E),
+                                      half: [0.62, 0.14], height: 2.3, solid: true, seats: [], seatHeight: 0, parts: [
+                                          P(.cube, [0, 1.52, 0], [1.24, 1.56, 0.26], .primary(1)),
+                                          P(.cube, [-0.56, 0.37, 0], [0.12, 0.74, 0.26], .primary(0.8)),
+                                          P(.cube, [0.56, 0.37, 0], [0.12, 0.74, 0.26], .primary(0.8)),
+                                          P(.cube, [0, 0.76, 0], [1.24, 0.04, 0.28], .glow(0x38F58A, 0.95)),
+                                      ])
+        d[.energyDrink] = FurnitureSpec(label: "Energy drink", symbol: "bolt.fill", defaultColor: RGB(hex: 0x38F58A),
+                                        half: [0.3, 0.3], height: 0.55, solid: false, seats: [], seatHeight: 0, parts: [
+                                            P(.cylinder, [0, 0.015, 0], [0.56, 0.03, 0.56], .fixed(0x202028)),
+                                            P(.cylinder, [0, 0.3, 0], [0.14, 0.36, 0.14], .primaryGlow(0.85)),
+                                            P(.cylinder, [0, 0.49, 0], [0.11, 0.03, 0.11], .fixed(0xC8CCD2)),
+                                        ], effects: [Effect(type: .swirl, pos: [0, 0.05, 0], useItemColor: true)])
 
         // ---- Maze pieces. A wall piece fills the gap between two pillars 1.5 m apart.
         let wallHalf: SIMD2<Float> = [0.62, 0.14]

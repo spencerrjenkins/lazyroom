@@ -176,6 +176,21 @@ enum SecurityTest {
             .welcome(yourID: 1, house: "h", rooms: Room.defaultHouse(), peers: [PeerInfo(id: 1, profile: .random(), roomID: 1, pose: Pose())]),
             .mazeRace(room: 1, race: MazeRace(phase: .lobby, organizer: 1, organizerName: "a", participants: [1], finishers: [], remaining: 5, elapsed: 0)),
             .chat(from: 1, room: 1, text: "hi"), .droneBump(room: 1, target: 1, from: 2, dir: SIMD3(1, 0, 0)),
+            .arcadeState(table: 1, state: ArcadeRules.view(ArcadeRules.new(.chess, seed: 1), seat: 0), seat: 0),
+            .arcadeState(table: 1, state: ArcadeRules.view(ArcadeRules.new(.battleship, seed: 1), seat: 1), seat: 1),
+            .arcadeState(table: 1, state: ArcadeRules.new(.morris, seed: 1), seat: -1),
+            .arcadeTable(ArcadeTable(id: 1, kind: .go, seats: [1, 0], names: ["a", ""])),
+            .poolState(room: 1, info: PoolGame(item: 1, seed: 1).info),
+            .poolEvents(room: 1, item: 1, events: [PoolEvent(kind: .crack, target: 1, text: "x")]),
+            .stove(room: 1, item: 1, state: StoveState(contents: [.egg], cooking: .scrambledEggs, elapsed: 1, chef: "a")),
+            .basket([.egg, .choppedOnion]),
+            .propUpserted(room: 1, prop: { var p = Prop(id: 1, kind: .dish, color: RGB(hex: 0), pos: .zero); p.dish = Dish(kind: .pizza, quality: .burnt); return p }()),
+            .catEvent(room: 1, owner: 1, by: 2, action: "pet"),
+            .arenaCaught(room: 1, player: 1, face: 2),
+            .arenaPickups(room: 1, consumed: [1, 2], by: 1),
+            .houseOptions(HouseOptions(unlimitedDrones: true)),
+            .soloRunners(room: 1, ids: [1]),
+            .roomUpserted(ArenaGenerator.makeRoom(name: "a", size: .small, seed: 1)),
         ]
         var decoded = 0
         for m in samples {

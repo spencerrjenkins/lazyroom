@@ -51,7 +51,11 @@ connections** (also Allow).
 | Look around | drag; on a trackpad, two-finger swipe; pinch or scroll wheel to zoom |
 | First person | **V** or the *First person* button (zooming all the way in also switches). **Click to capture the mouse**, then move it to aim, like most first-person games; a crosshair marks the center. Clicking acts on what's under the crosshair (sit, walk there). WASD walk and strafe, ←/→ turn, **Esc** frees the mouse. Sensitivity and invert-Y are in Settings ⚙︎ |
 | Chat | **Return**, type, **Return** (Esc to cancel) |
-| Emotes | **1** wave · **2** dance · **3**/Space jump (a new one can't start until the current one finishes) |
+| Move faster or slower | double-tap **W** sprint · **Shift** slow walk · **Control** crouch (fits through crawl gaps) |
+| Jump | **Space** or **3**: a real jump. Clears low walls and gets you onto tables and counters; never clears a maze wall |
+| Use things | **E** next to a computer, fridge, counter, stove or pool table (or click it); **E** still sits if a seat is right there |
+| Cat | **M** to make yours meow, click a cat to pet it. Set one up under *Avatar → Your cat* |
+| Emotes | **1** wave · **2** dance (a new one can't start until the current one finishes) |
 | Edit room | **B** or *Edit room*: click to select, drag to move (⌥ = no snap), **R** rotate, **⌫** delete |
 | Toys | click one (or **G** near it) to pick up · **T** throw, hold longer to throw farther (first person: click/hold) · **F** use (first person: right-click) · **G**/**Q** drop. Walk into a beach ball to kick it |
 | Effects | click a fog machine, bubble machine, spark fountain, confetti cannon or campfire to switch it on/off |
@@ -81,7 +85,57 @@ Other features:
     teleporters) are also in the editor, so you can build your own course in any room.
 - **Drone launcher** (in the editor's toys, and hidden in bigger mazes): fires little rotor drones that
   hunt down the nearest other person, bump them (a harmless shove and a "Bzzt!") and climb over walls they
-  get stuck behind. Up to 10 per room; each powers down after 25 s.
+  get stuck behind. Up to 10 per room; each powers down after 25 s (see Experimental for removing both limits).
+
+### Computers: 14 games
+
+Use any computer (the desks, the arcade cabinets) to open **LazyOS**: Chess, Checkers, Reversi, Connect
+Four, Tic-Tac-Toe, Gomoku, Dots & Boxes, Battleship, Mancala, Nine Men's Morris, Memory Match, Go 9×9,
+Hex and Nim. Play the computer, open a table anyone can join or watch, or invite someone: they get a
+banner wherever they are in the house. The host runs the rules, and only sends a player what that seat
+may see: the other fleet and face-down cards never leave the host.
+
+### Pool
+
+The Gaming Den has a table, and it's in the furniture list. Eight-ball for two (alone, you just keep shooting). Mouse or A/D aims, W/S raises the cue, hold click or Space and let go at the right power.
+
+Strike the very top of the ball and you'll find out why you shouldn't. The ball can land in the room,
+bonk housemates, lodge in the ceiling and upset the furniture; a hard enough one may come back for your
+screen. Keep scratching and gravity gets low. Sometimes your cue is a duck.
+
+### Kitchen
+
+Take ingredients from a fridge, chop them on a counter and cook on a stove; you have to be near the thing
+you're using. There are 16 recipes (the recipe book is in the panel), and anything else makes mystery stew.
+Take it off too early and it's undercooked; leave it and it burns, with flames. Serve it to get a plate you
+can eat (F) or throw at someone (T). Older saved kitchens get a stove added next to their counter.
+
+### Chase arenas
+
+*New room → Chase arena*, then **Start a chase**. Original, flat-faced lurkers hunt everyone who joined, get
+faster over time, and more turn up every 30 s. Sprinting runs on stamina here; energy drinks refill it. Low
+walls stop lurkers but not a jumping player, and crawl gaps stop them but not a crouching one. If you're caught
+you become a ghost and watch. The longest survival wins and goes on the room's records. Arenas are
+first person, and lurkers are the host's: everyone sees the same ones.
+
+### Editing locks
+
+Mazes and arenas can't have their furniture or toys changed at all: the host refuses, whoever asks and however.
+Only the room's name and colors can change, or a whole new layout be generated. While a race, chase or solo
+timed run is on, not even that: edit mode closes, and the room can't be resized, deleted or regenerated.
+A solo runner left idle keeps the course locked until they finish or leave.
+
+### Experimental
+
+*Settings → Experimental → Unlimited drones* removes the launcher's drone limit and the drones' time limit
+for the whole house, until it's switched off. Firing is still limited to about 3 a second per person, and
+*Power down every drone* clears the room. Enough drones will slow every Mac in the house; it's that kind of option.
+
+### Keys that macOS may keep
+
+Control is crouch, so a Control-arrow or Control-Space that macOS has bound (Mission Control, input source)
+goes to macOS: crouch with W/A/S/D, or free those shortcuts in System Settings. In play, Control-click no
+longer means right click (it still does in edit mode).
 
 ## Why it's light on the GPU
 
@@ -185,7 +239,7 @@ in-process network test incl. toys, drones and races), `--snapshot out.png [--fp
 whose first room is a maze), `LAZYROOM_BOT_RACE=1` with `--bot` (the bot starts a race),
 `--bot [host]` (a fake housemate that walks laps), `LAZYROOM_AUTOHOST=1` (host on launch),
 `LAZYROOM_WORLD=/path/rooms.json` (use a different rooms file), `LAZYROOM_DEBUG=1` (log frame-loop state),
-`--securitytest` (attack and fuzz tests, see Security), `--uxtest [seed] [seconds]` (a real host plus three
+`--featuretest` (needs LAZYROOM_WORLD: chess perft and every game's rules and clicks, pool, jumping, stances, held keys, then two real clients playing each feature through a real host), `--securitytest` (attack and fuzz tests, see Security), `--uxtest [seed] [seconds]` (a real host plus three
 simulated housemates doing normal and bizarre things: key mashing, clicks everywhere, editing mid-race,
 leaving mid-throw, absurd text. It checks ~40 invariants every frame and, after each burst, that every Mac
 agrees on the rooms, toys and who is where. It saves rooms, so it requires `LAZYROOM_WORLD`), `LAZYROOM_CODE=XXXX-XXXX-XXXX` (house code for `--bot`

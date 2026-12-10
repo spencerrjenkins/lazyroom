@@ -145,11 +145,17 @@ struct ProfileSheet: View {
     @EnvironmentObject var game: GameState
     @Environment(\.dismiss) var dismiss
     @ViewState private var draft = AvatarProfile.load()
+    @ViewState private var tab = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Your avatar").font(.title2.bold())
-            ProfileEditor(profile: $draft)
+            Picker("", selection: $tab) {
+                Text("Your avatar").tag(0)
+                Text("Your cat").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if tab == 0 { ProfileEditor(profile: $draft) } else { CatEditor(profile: $draft) }
             HStack {
                 Button("Randomize colors") {
                     draft.bodyColor = RGB(hex: AvatarProfile.palette.randomElement()!)

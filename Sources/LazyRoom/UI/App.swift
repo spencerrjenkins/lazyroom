@@ -23,6 +23,9 @@ enum Entry {
         if args.contains("--securitytest") {
             SecurityTest.run()   // never returns
         }
+        if args.contains("--featuretest") {
+            MainActor.assumeIsolated { FeatureTest.run() }
+        }
         if args.contains("--selftest") {
             Diagnostics.selfTest()   // never returns
         }
@@ -31,6 +34,9 @@ enum Entry {
             let rooms = [MazeGenerator.makeRoom(name: "Maze", size: .medium), Room.livingRoom()]
             let ok = (try? JSONEncoder().encode(rooms).write(to: URL(fileURLWithPath: args[i + 1]))) != nil
             exit(ok ? 0 : 1)
+        }
+        if let i = args.firstIndex(of: "--panels"), i + 1 < args.count {
+            exit(MainActor.assumeIsolated { FeatureDemo.panels(to: args[i + 1]) } ? 0 : 1)
         }
         if let i = args.firstIndex(of: "--icon"), i + 1 < args.count {
             exit(MainActor.assumeIsolated { Diagnostics.icon(to: args[i + 1]) } ? 0 : 1)
@@ -117,7 +123,9 @@ enum Diagnostics {
         let game = GameState()
         let args = CommandLine.arguments
         let savedFP = UserDefaults.standard.bool(forKey: "lazyroom.firstPerson")
-        if args.contains("--maze") {
+        if let scene = ["--den", "--pool", "--kitchen", "--arena", "--cats"].first(where: args.contains) {
+            FeatureDemo.load(game, scene: scene)
+        } else if args.contains("--maze") {
             let size: MazeSize = args.contains("--large") ? .large : args.contains("--small") ? .small : .medium
             game.loadMazeDemo(overview: args.contains("--overview"), size: size)
         } else {

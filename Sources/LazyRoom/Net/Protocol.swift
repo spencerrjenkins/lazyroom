@@ -19,6 +19,8 @@ enum FrameKind: UInt8 {
     case snapshot = 3
     case props = 4      // host -> clients: positions of flying/rolling toys (2 + 16*n bytes)
     case drones = 5     // host -> clients: drone positions (2 + 20*n bytes: id, owner, xyz)
+    case pool = 6       // host -> clients: balls of a pool table in play (5 + 14*n bytes)
+    case lurkers = 7    // host -> clients: chase arena monsters (same layout as drones: id, face, xyz)
 }
 
 let kMaxClientMessage = 1 << 20      // host accepts at most 1 MB per message (a big maze room is ~60 KB)
@@ -49,6 +51,36 @@ enum ClientMsg: Codable {
     // Drones
     case fireDrone(UInt32, origin: SIMD3<Float>, dir: SIMD3<Float>)   // launcher prop id
     case swatDrone(UInt32)
+    // House options (Settings → Experimental)
+    case setHouseOptions(HouseOptions)
+    case recallAllDrones
+    // A solo run on a course started/stopped (a run in progress locks the course for editing)
+    case soloRun(room: UInt32, running: Bool)
+    // Computers
+    case arcadeCreate(kind: ArcadeKind, cpu: Bool, invite: UInt32?)
+    case arcadeJoin(UInt32)
+    case arcadeWatch(UInt32)
+    case arcadeLeave(UInt32)
+    case arcadeMove(UInt32, ArcadeMove)
+    case arcadeResign(UInt32)
+    case arcadeRematch(UInt32)
+    // Pool
+    case poolJoin(item: UInt32)
+    case poolLeave(item: UInt32)
+    case poolShoot(item: UInt32, angle: Float, power: Float, elevation: Float)
+    case poolRerack(item: UInt32)
+    // Cooking
+    case cookTake(Ingredient)
+    case cookDiscard(Ingredient)
+    case cookChop(Ingredient)
+    case cookAdd(stove: UInt32, Ingredient)
+    case cookEmpty(stove: UInt32)
+    case cookStart(stove: UInt32)
+    case cookServe(stove: UInt32)
+    // Cats
+    case catAction(owner: UInt32, action: String)
+    // Chase arenas
+    case arenaPickup(room: UInt32, item: UInt32)
 }
 
 enum ServerMsg: Codable {
@@ -70,6 +102,27 @@ enum ServerMsg: Codable {
     case droneRemoved(room: UInt32, drone: UInt32, popped: Bool)
     case droneBump(room: UInt32, target: UInt32, from: UInt32, dir: SIMD3<Float>)
     case error(String)
+    case notice(String)                            // something a player should read in the chat
+    case houseOptions(HouseOptions)
+    case soloRunners(room: UInt32, ids: [UInt32])  // who's on a timed run right now
+    // Computers
+    case arcadeTable(ArcadeTable)
+    case arcadeTableGone(UInt32)
+    case arcadeState(table: UInt32, state: ArcadeState, seat: Int)
+    case arcadeInvite(table: UInt32, from: UInt32)
+    // Pool
+    case poolState(room: UInt32, info: PoolInfo)
+    case poolGone(room: UInt32, item: UInt32)
+    case poolEvents(room: UInt32, item: UInt32, events: [PoolEvent])
+    // Cooking
+    case basket([Ingredient])
+    case stove(room: UInt32, item: UInt32, state: StoveState?)
+    case propSplat(room: UInt32, target: UInt32, dish: Dish?)
+    // Cats
+    case catEvent(room: UInt32, owner: UInt32, by: UInt32, action: String)
+    // Chase arenas
+    case arenaCaught(room: UInt32, player: UInt32, face: Int)
+    case arenaPickups(room: UInt32, consumed: [UInt32], by: UInt32)
 }
 
 enum Wire {
@@ -202,6 +255,40 @@ enum Wire {
             if p.x.isFinite && p.y.isFinite && p.z.isFinite { out.append((id, owner, simd_clamp(p, SIMD3(repeating: -60), SIMD3(repeating: 60)))) }
         }
         return out
+    }
+
+    // MARK: Pool balls
+
+    static func poolFrame(item: UInt32, balls: [(id: Int, pos: SIMD3<Float>, on: Bool, escaped: Bool)]) -> Packet {
+        var d = Data(capacity: 5 + balls.count * 14)
+        var le = item.littleEndian
+        withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        d.append(UInt8(min(balls.count, 16)))
+        for b in balls.prefix(16) {
+            d.append(UInt8(truncatingIfNeeded: b.id))
+            d.append((b.on ? 1 : 0) | (b.escaped ? 2 : 0))
+            appendF(b.pos.x, &d); appendF(b.pos.y, &d); appendF(b.pos.z, &d)
+        }
+        return frame(.pool, d)
+    }
+
+    static func readPool(_ d: Data) -> (item: UInt32, balls: [(id: Int, pos: SIMD3<Float>, on: Bool, escaped: Bool)])? {
+        guard d.count >= 5 else { return nil }
+        var o = d.startIndex
+        let item = UInt32(d[o]) | UInt32(d[o + 1]) << 8 | UInt32(d[o + 2]) << 16 | UInt32(d[o + 3]) << 24
+        let n = min(Int(d[o + 4]), 16)
+        o += 5
+        var out: [(id: Int, pos: SIMD3<Float>, on: Bool, escaped: Bool)] = []
+        for _ in 0..<n {
+            guard d.endIndex - o >= 14 else { break }
+            let id = min(Int(d[o]), 15), f = d[o + 1]
+            o += 2
+            let p = SIMD3(readF(d, &o), readF(d, &o), readF(d, &o))
+            if p.x.isFinite && p.y.isFinite && p.z.isFinite {
+                out.append((id, simd_clamp(p, SIMD3(repeating: -80), SIMD3(repeating: 80)), f & 1 != 0, f & 2 != 0))
+            }
+        }
+        return (item, out)
     }
 
     // MARK: Little-endian floats
@@ -586,7 +673,37 @@ extension ServerMsg {
             return .error(text.limited(200))
         case .roomSettings(let st):
             return .roomSettings(st)   // Room.apply() bounds every field
-        case .roomRemoved, .itemRemoved, .peerLeft, .poked, .propRemoved, .droneRemoved:
+        case .notice(let text):
+            let t = text.limited(200)
+            return t.isEmpty ? nil : .notice(t)
+        case let .soloRunners(room, ids):
+            return .soloRunners(room: room, ids: Array(ids.prefix(64)))
+        case .arcadeTable(let t):
+            return t.sanitized().map { .arcadeTable($0) }
+        case let .arcadeState(table, state, seat):
+            guard let st = state.sanitized() else { return nil }
+            return .arcadeState(table: table, state: st, seat: (-1...1).contains(seat) ? seat : -1)
+        case let .poolState(room, info):
+            return info.sanitized().map { .poolState(room: room, info: $0) }
+        case let .poolEvents(room, item, events):
+            let clean = events.prefix(32).map { PoolEvent(kind: $0.kind, target: $0.target, text: $0.text.limited(160)) }
+            return .poolEvents(room: room, item: item, events: Array(clean))
+        case .basket(let b):
+            return .basket(Array(b.prefix(kBasketSize)))
+        case let .stove(room, item, state):
+            guard var st = state else { return .stove(room: room, item: item, state: nil) }
+            st.contents = Array(st.contents.prefix(kPotSize))
+            st.elapsed = st.elapsed.clamped(0, 86_400)
+            st.chef = st.chef.limited(20)
+            return .stove(room: room, item: item, state: st)
+        case let .catEvent(room, owner, by, action):
+            return .catEvent(room: room, owner: owner, by: by, action: action.limited(12))
+        case let .arenaCaught(room, player, face):
+            return .arenaCaught(room: room, player: player, face: min(max(face, 0), kLurkerFaces - 1))
+        case let .arenaPickups(room, consumed, by):
+            return .arenaPickups(room: room, consumed: Array(consumed.prefix(64)), by: by)
+        case .roomRemoved, .itemRemoved, .peerLeft, .poked, .propRemoved, .droneRemoved, .houseOptions,
+             .arcadeTableGone, .arcadeInvite, .poolGone, .propSplat:
             return self
         }
     }

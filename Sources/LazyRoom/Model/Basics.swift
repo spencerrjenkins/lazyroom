@@ -3,7 +3,7 @@ import SwiftUI
 import simd
 
 /// Protocol version; clients and hosts must match.
-let kProtocolVersion = 3   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit
+let kProtocolVersion = 4   // 2: toys + effects, 3: mazes, races, drones, emote sequence bit, 4: real jumps, stances, computers, pool, cooking, cats, chase arenas
 let kDefaultPort: UInt16 = 47474
 let kServiceType = "_lazyroom._tcp"
 
@@ -74,13 +74,16 @@ struct Pose: Codable, Equatable {
     /// first one is seen as a new jump (the emote value alone would look unchanged).
     var emoteSeq: Bool { flags & 0x10 != 0 }
 
-    static func flags(walking: Bool, emote: Emote, seq: Bool = false) -> UInt8 {
-        (walking ? 1 : 0) | (emote.rawValue << 1) | (seq ? 0x10 : 0)
+    var crouching: Bool { flags & 0x20 != 0 }
+    var sprinting: Bool { flags & 0x40 != 0 }
+
+    static func flags(walking: Bool, emote: Emote, seq: Bool = false, crouching: Bool = false, sprinting: Bool = false) -> UInt8 {
+        (walking ? 1 : 0) | (emote.rawValue << 1) | (seq ? 0x10 : 0) | (crouching ? 0x20 : 0) | (sprinting ? 0x40 : 0)
     }
 
     func sanitized() -> Pose {
         func c(_ v: Float, _ lim: Float) -> Float { v.isFinite ? min(max(v, -lim), lim) : 0 }
-        return Pose(x: c(x, 50), y: c(y, 5), z: c(z, 50), yaw: c(yaw, 100), flags: flags & 0x1F)
+        return Pose(x: c(x, 50), y: c(y, 5), z: c(z, 50), yaw: c(yaw, 100), flags: flags & 0x7F)
     }
 }
 

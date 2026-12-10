@@ -201,8 +201,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         staticBuckets.clear()
         staticEmitters.clear()   // also when there's no room (no fog floating in the void)
         if let room = game.currentRoom {
-            SceneBuilder.buildRoom(room, selected: game.editMode ? game.selectedItemID : nil, ceiling: game.firstPerson, into: &staticBuckets)
-            SceneBuilder.roomEffects(room, into: &staticEmitters)
+            let hidden = game.consumedPickups[room.id] ?? []
+            SceneBuilder.buildRoom(room, selected: game.editMode ? game.selectedItemID : nil, ceiling: game.firstPerson || game.poolAiming != nil, hidden: hidden, into: &staticBuckets)
+            SceneBuilder.roomEffects(room, hidden: hidden, into: &staticEmitters)
         }
         let total = staticBuckets.total
         staticBatches.removeAll(keepingCapacity: true)
@@ -231,7 +232,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         shadows.removeAll(keepingCapacity: true)
         var labelDraws: [(LabelTexture, SIMD3<Float>, Float)] = []
         let eye = game.eye
-        let hideSelf = game.firstPerson
+        let hideSelf = game.firstPerson || game.poolAiming != nil
         emitters.clear()
         emitters.append(staticEmitters)
 
@@ -258,16 +259,43 @@ final class Renderer: NSObject, MTKViewDelegate {
             emitters.add(.burst, at: b.pos, color: b.color.v3, seed: UInt32(truncatingIfNeeded: Int(b.start * 997)) & 0xFFFFF,
                          misc: SIMD4(start, 0, 0, 0))
         }
-        if hideSelf, let mine = heldBy[game.myID] {
+        FeatureRender.append(game, now: now, into: &dynBuckets, shadows: &shadows, emitters: &emitters)
+        for cat in game.cats.values {
+            guard let prof = game.avatars[cat.owner]?.profile.cat else { continue }
+            let dist = simd_distance_squared(cat.pos, eye)
+            if dist < 36 {
+                let key = prof.name
+                if key != cat.nameKey { cat.nameKey = key; cat.nameLabel = labels.nameTag(name: prof.name, emoji: "🐈", status: "", isMe: false) }
+                let top = cat.pos.y + 0.62 * prof.size * kCatScale
+                if let n = cat.nameLabel {
+                    let c = SIMD3(cat.pos.x, top, cat.pos.z)
+                    labelDraws.append((n, c, simd_distance_squared(c, eye)))
+                }
+            }
+            let say = cat.bubbleText ?? ""
+            if say != cat.bubbleKey { cat.bubbleKey = say; cat.bubbleLabel = say.isEmpty ? nil : labels.bubble(say) }
+            if let b = cat.bubbleLabel, !say.isEmpty {
+                let c = SIMD3(cat.pos.x, cat.pos.y + 0.85 * prof.size * kCatScale, cat.pos.z)
+                labelDraws.append((b, c, simd_distance_squared(c, eye) - 0.001))
+            }
+        }
+        for l in game.lurkers.values {
+            guard let tex = labels.lurkerFace(l.face) else { continue }
+            let t = Float(now.truncatingRemainder(dividingBy: 1000))
+            let c = l.pos + SIMD3(0, 1.08 + 0.03 * sin(t * 9 + Float(l.id)), 0)
+            labelDraws.append((tex, c, simd_distance_squared(c, eye)))
+            shadows.append(SIMD4(l.pos.x, l.pos.z, 0.9, 0.5))
+        }
+        if hideSelf, let mine = heldBy[game.myID], game.poolAiming == nil {
             PropRender.appendViewModel(mine, eye: game.eye, right: game.camRight, up: game.camUp, forward: game.camForward,
                                        into: &dynBuckets, emitters: &emitters)
         }
 
         for a in game.avatars.values {
             if hideSelf && a.id == game.myID { continue }   // don't draw yourself in first person
-            SceneBuilder.appendAvatar(a, now: now, held: heldBy[a.id], into: &dynBuckets, shadows: &shadows, emitters: &emitters)
+            SceneBuilder.appendAvatar(a, now: now, held: heldBy[a.id], ghost: game.isGhost(a.id), into: &dynBuckets, shadows: &shadows, emitters: &emitters)
             refreshLabels(a, isMe: a.id == game.myID)
-            var y: Float = a.pos.y + 1.98
+            var y: Float = a.pos.y + 1.98 - 0.72 * a.crouchAmount
             if a.profile.hat == .topHat || a.profile.hat == .party { y += 0.08 }
             if let n = a.nameLabel {
                 let c = SIMD3(a.pos.x, y, a.pos.z)
@@ -395,7 +423,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !labelDraws.isEmpty {
             enc.setRenderPipelineState(p.label)
             // Name tags normally show through walls; in a maze that would give everyone away.
-            enc.setDepthStencilState(game.currentRoom?.maze != nil ? depthTest : depthOff)
+            enc.setDepthStencilState(game.currentRoom?.isChallenge == true ? depthTest : depthOff)
             for (l, c, _) in labelDraws {
                 var inst = (SIMD4<Float>(c, 1), SIMD4<Float>(l.size.x, l.size.y, 0, 0))
                 enc.setVertexBytes(&inst, length: 32, index: 1)

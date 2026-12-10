@@ -56,7 +56,8 @@ struct Room: Codable, Equatable, Identifiable {
     var items: [RoomItem]
     var props: [Prop] = []
     var maze: MazeInfo? = nil          // set for generated maze rooms
-    var records: [MazeRecord] = []     // best times from start pad to trophy
+    var records: [MazeRecord] = []     // best times from start pad to trophy (arenas: longest survivals)
+    var arena: ArenaInfo? = nil        // set for generated chase arenas
 
     init(id: UInt32, name: String, width: Float, depth: Float, wallColor: RGB, floorColor: RGB, items: [RoomItem], props: [Prop] = []) {
         self.id = id; self.name = name; self.width = width; self.depth = depth
@@ -76,7 +77,11 @@ struct Room: Codable, Equatable, Identifiable {
         props = try c.decodeIfPresent([Prop].self, forKey: .props) ?? []
         maze = try c.decodeIfPresent(MazeInfo.self, forKey: .maze)
         records = try c.decodeIfPresent([MazeRecord].self, forKey: .records) ?? []
+        arena = try c.decodeIfPresent(ArenaInfo.self, forKey: .arena)
     }
+
+    /// Generated challenge maps: their layout is the game, so it can't be edited.
+    var isChallenge: Bool { maze != nil || arena != nil }
 
     var settings: RoomSettings {
         RoomSettings(id: id, name: name, width: width, depth: depth, wallColor: wallColor, floorColor: floorColor)
@@ -90,7 +95,7 @@ struct Room: Codable, Equatable, Identifiable {
     mutating func apply(_ s: RoomSettings, clampContents: Bool = true) {
         name = s.name.limited(32)
         if name.isEmpty { name = "Room" }
-        if maze == nil {   // a maze's size is fixed by its grid
+        if !isChallenge {   // a maze's size is fixed by its grid, an arena's by its layout
             width = s.width.isFinite ? min(max(s.width, kRoomSizeRange.lowerBound), kRoomSizeRange.upperBound) : 8
             depth = s.depth.isFinite ? min(max(s.depth, kRoomSizeRange.lowerBound), kRoomSizeRange.upperBound) : 8
         }
@@ -128,7 +133,11 @@ struct Room: Codable, Equatable, Identifiable {
             let w = Float(m.cols) * kMazeCell, d = Float(m.rows) * kMazeCell
             if kRoomSizeRange.contains(w) && kRoomSizeRange.contains(d) { r.width = w; r.depth = d } else { r.maze = nil }
         }
-        r.apply(settings)
+        if let a = arena {
+            let s = Float(a.size)
+            if kRoomSizeRange.contains(s) { r.width = s; r.depth = s } else { r.arena = nil }
+        }
+        r.apply(r.settings)
         return r
     }
 
@@ -179,28 +188,29 @@ struct Room: Codable, Equatable, Identifiable {
     }
 
     static func gamingDen(id: UInt32 = randomID(), name: String = "Gaming Den") -> Room {
-        var r = Room(id: id, name: name, width: 8, depth: 7, wallColor: RGB(hex: 0x3D4466), floorColor: RGB(hex: 0x4A4E5A), items: [])
+        var r = Room(id: id, name: name, width: 9, depth: 9, wallColor: RGB(hex: 0x3D4466), floorColor: RGB(hex: 0x4A4E5A), items: [])
         func add(_ k: FurnitureKind, _ x: Float, _ z: Float, _ rot: Int = 0, _ c: UInt32? = nil) {
             r.items.append(RoomItem(id: randomID(), kind: k, x: x, z: z, rot: rot, color: c.map(RGB.init(hex:)) ?? k.spec.defaultColor))
         }
-        add(.rug, 0, 0.3, 0, 0x2E8B8B)
-        add(.desk, -2.4, -3.1, 0)
-        add(.chair, -2.4, -2.3, 2)
-        add(.desk, 0, -3.1, 0)
-        add(.chair, 0, -2.3, 2)
-        add(.desk, 2.4, -3.1, 0)
-        add(.chair, 2.4, -2.3, 2)
-        add(.tv, 0, 3.2, 2)
-        add(.beanbag, -1.2, 1.4, 2, 0xE05A8A)
-        add(.beanbag, 1.2, 1.4, 2, 0x5AA0E0)
-        add(.lamp, 3.6, 3.1, 0, 0xB48CFF)
-        add(.plant, -3.6, 3.0)
-        add(.fogMachine, -3.4, 1.0, 1)
-        add(.sparkFountain, 3.3, 1.6)
+        add(.rug, 0, 2.3, 0, 0x2E8B8B)
+        add(.desk, -2.4, -4.1, 0)
+        add(.chair, -2.4, -3.3, 2)
+        add(.desk, 0, -4.1, 0)
+        add(.chair, 0, -3.3, 2)
+        add(.desk, 2.4, -4.1, 0)
+        add(.chair, 2.4, -3.3, 2)
+        add(.poolTable, 0, -0.6)
+        add(.tv, 0, 4.2, 2)
+        add(.beanbag, -1.2, 2.4, 2, 0xE05A8A)
+        add(.beanbag, 1.2, 2.4, 2, 0x5AA0E0)
+        add(.lamp, 4.1, 4.1, 0, 0xB48CFF)
+        add(.plant, -4.1, 4.0)
+        add(.fogMachine, -3.9, 2.0, 1)
+        add(.sparkFountain, 3.8, 2.6)
         r.props = [
-            Prop(id: randomID(), kind: .sparkler, color: PropKind.sparkler.defaultColor, pos: [0.8, 0.03, 0.6]),
-            Prop(id: randomID(), kind: .frisbee, color: PropKind.frisbee.defaultColor, pos: [-0.6, 0.05, 0.2]),
-            Prop(id: randomID(), kind: .balloon, color: PropKind.balloon.defaultColor, pos: [2.0, kWallHeight - 0.2, -1.0]),
+            Prop(id: randomID(), kind: .sparkler, color: PropKind.sparkler.defaultColor, pos: [0.8, 0.03, 1.4]),
+            Prop(id: randomID(), kind: .frisbee, color: PropKind.frisbee.defaultColor, pos: [-0.6, 0.05, 1.2]),
+            Prop(id: randomID(), kind: .balloon, color: PropKind.balloon.defaultColor, pos: [3.0, kWallHeight - 0.2, 0.5]),
         ]
         return r
     }
@@ -213,6 +223,7 @@ struct Room: Codable, Equatable, Identifiable {
         add(.kitchenCounter, -1.6, -2.65)
         add(.kitchenCounter, 0.3, -2.65)
         add(.fridge, 2.2, -2.6)
+        add(.stove, -3.0, -2.65)
         add(.diningTable, 0, 0.6)
         add(.chair, -0.5, -0.1, 0, 0x8B6A4A)
         add(.chair, 0.5, -0.1, 0, 0x8B6A4A)
@@ -220,6 +231,31 @@ struct Room: Codable, Equatable, Identifiable {
         add(.chair, 0.5, 1.3, 2, 0x8B6A4A)
         add(.plant, 3.0, 2.5)
         return r
+    }
+
+    /// Kitchens saved before cooking existed have a fridge and counters but nowhere to cook.
+    /// Called when a host loads the house: finds a free spot next to a counter for a stove.
+    func addingMissingStove() -> Room {
+        guard !isChallenge, !items.contains(where: { $0.kind == .stove }), items.count < kMaxItemsPerRoom,
+              items.contains(where: { $0.kind == .fridge }), let counter = items.first(where: { $0.kind == .kitchenCounter }) else { return self }
+        var r = self
+        let along: SIMD2<Float> = counter.rot & 1 == 0 ? [1, 0] : [0, 1]
+        let h = SIMD2<Float>(counter.rot & 1 == 0 ? 0.45 : 0.32, counter.rot & 1 == 0 ? 0.32 : 0.45)
+        let solids = items.filter { $0.kind.spec.solid }
+        var spots: [SIMD2<Float>] = []
+        for k in 0..<40 {
+            let d = 1.4 + Float(k / 2) * 0.25
+            spots.append(SIMD2(counter.x, counter.z) + along * (k % 2 == 0 ? d : -d))
+        }
+        for k in 0..<30 { spots.append(SIMD2(-width * 0.4 + Float(k % 6) * width * 0.16, -depth * 0.4 + Float(k / 6) * depth * 0.2)) }
+        for p in spots where abs(p.x) + h.x < width / 2 && abs(p.y) + h.y < depth / 2 {
+            let clear = !solids.contains { abs($0.x - p.x) < $0.halfExtents.x + h.x && abs($0.z - p.y) < $0.halfExtents.y + h.y }
+            if clear {
+                r.items.append(RoomItem(id: randomID(), kind: .stove, x: p.x, z: p.y, rot: counter.rot, color: FurnitureKind.stove.spec.defaultColor))
+                return r
+            }
+        }
+        return self
     }
 
     static func defaultHouse() -> [Room] {

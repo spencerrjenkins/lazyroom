@@ -52,6 +52,7 @@ enum PropRender {
         case .umbrella: return T(0.32, 0.95, 0.12)
         case .sparkler: return T(0.38, 0.95, 0.3) * .rotationX(0.5)
         case .droneLauncher: return T(0.34, 0.95, 0.3)
+        case .dish: return T(0.3, 0.92, 0.34)
         }
     }
 
@@ -68,7 +69,7 @@ enum PropRender {
     /// Draws a toy in its own local frame `m`.
     /// - stringLength: balloon string, which hangs from the balloon down to whoever holds it.
     static func append(_ kind: PropKind, color: RGB, on: Bool, at m: M4, seed: UInt32,
-                       highlighted: Bool = false, stringLength: Float = 0.55,
+                       highlighted: Bool = false, stringLength: Float = 0.55, dish: Dish? = nil,
                        into b: inout InstanceBuckets, emitters: inout EmitterBuckets) {
         var c = color.v3
         var glow: Float = 0
@@ -119,6 +120,62 @@ enum PropRender {
             // A spare drone riding on top.
             b.add(.sphere, m * T(0, 0.13, -0.06) * S(0.2, 0.07, 0.2), color.scaled(1.25).v3, glow: glow)
             b.add(.sphere, m * T(0, 0.13, 0.03) * S(0.04), [1, 0.25, 0.2], glow: 1)
+        case .dish:
+            appendDish(dish, at: m, into: &b)
+        }
+    }
+
+    /// A plate of whatever came off the stove.
+    static func appendDish(_ dish: Dish?, at m: M4, into b: inout InstanceBuckets) {
+        b.add(.cylinder, m * S(0.26, 0.02, 0.26), [0.95, 0.94, 0.9])
+        guard let dish else { return }
+        let burnt = dish.quality == .burnt
+        let raw = dish.quality == .undercooked
+        func tone(_ c: RGB) -> SIMD3<Float> {
+            burnt ? simd_mix(c.v3, SIMD3(0.06, 0.05, 0.05), SIMD3(repeating: 0.82)) : raw ? simd_mix(c.v3, SIMD3(0.95, 0.93, 0.85), SIMD3(repeating: 0.4)) : c.v3
+        }
+        let main = tone(dish.kind.mainColor), top = tone(dish.kind.toppingColor)
+        switch dish.kind {
+        case .hotCocoa:
+            b.add(.cylinder, m * T(0, 0.05, 0) * S(0.1, 0.09, 0.1), [0.85, 0.85, 0.9])
+            b.add(.cylinder, m * T(0, 0.095, 0) * S(0.085, 0.01, 0.085), main)
+            b.add(.sphere, m * T(0, 0.105, 0) * S(0.06, 0.03, 0.06), top)
+        case .tomatoSoup:
+            b.add(.cylinder, m * T(0, 0.04, 0) * S(0.17, 0.07, 0.17), [0.92, 0.9, 0.85])
+            b.add(.cylinder, m * T(0, 0.075, 0) * S(0.15, 0.01, 0.15), main)
+            b.add(.sphere, m * T(0.02, 0.085, 0.01) * S(0.03, 0.012, 0.03), top)
+        case .pizza:
+            b.add(.cylinder, m * T(0, 0.025, 0) * S(0.22, 0.02, 0.22), RGB(hex: 0xD9A95A).v3)
+            b.add(.cylinder, m * T(0, 0.037, 0) * S(0.19, 0.01, 0.19), main)
+            for (x, z) in [(0.05, 0.04), (-0.05, 0.03), (0.0, -0.06), (0.06, -0.03)] as [(Float, Float)] {
+                b.add(.cylinder, m * T(x, 0.045, z) * S(0.04, 0.006, 0.04), top)
+            }
+        case .chocolateCake:
+            b.add(.cylinder, m * T(0, 0.06, 0) * S(0.16, 0.1, 0.16), main)
+            b.add(.cylinder, m * T(0, 0.115, 0) * S(0.165, 0.012, 0.165), top)
+        case .pancakes:
+            for k in 0..<3 { b.add(.cylinder, m * T(0, 0.022 + Float(k) * 0.022, 0) * S(0.17, 0.02, 0.17), main) }
+            b.add(.cube, m * T(0, 0.09, 0) * S(0.05, 0.012, 0.05), top)
+        case .fries, .fishAndChips:
+            for k in 0..<7 {
+                let a = Float(k) * 0.9
+                b.add(.cube, m * T(cos(a) * 0.08, 0.04, sin(a) * 0.08) * .rotationY(a) * S(0.11, 0.018, 0.018), tone(RGB(hex: 0xF2C14E)))
+            }
+            if dish.kind == .fishAndChips { b.add(.sphere, m * T(0, 0.04, 0) * S(0.16, 0.05, 0.07), main) }
+        case .roastChicken:
+            b.add(.sphere, m * T(0, 0.07, 0) * S(0.2, 0.11, 0.14), main)
+            for x: Float in [-0.09, 0.09] { b.add(.sphere, m * T(x, 0.06, 0.06) * S(0.06, 0.05, 0.09), main) }
+        case .grilledCheese:
+            for y: Float in [0.025, 0.065] { b.add(.cube, m * T(0, y, 0) * S(0.18, 0.025, 0.18), main) }
+            b.add(.cube, m * T(0, 0.045, 0) * S(0.19, 0.012, 0.19), tone(RGB(hex: 0xF3B72E)))
+        case .mysteryStew:
+            b.add(.cylinder, m * T(0, 0.045, 0) * S(0.18, 0.08, 0.18), [0.25, 0.25, 0.28])
+            b.add(.cylinder, m * T(0, 0.085, 0) * S(0.16, 0.01, 0.16), main, glow: burnt ? 0 : 0.4)
+            b.add(.sphere, m * T(0.04, 0.095, 0.02) * S(0.04), top, glow: 0.5)
+            b.add(.sphere, m * T(-0.04, 0.095, -0.03) * S(0.03), top, glow: 0.5)
+        default:   // eggs, pasta, rice, mash, risotto: a nice heap
+            b.add(.sphere, m * T(0, 0.04, 0) * S(0.2, 0.07, 0.2), main)
+            b.add(.sphere, m * T(0.03, 0.07, 0.02) * S(0.08, 0.035, 0.08), top)
         }
     }
 
@@ -159,10 +216,12 @@ enum PropRender {
             m = T(s.pos) * .rotationY(s.spin) * .rotationZ(.pi / 2) * T(0, -0.22, 0)
         case .droneLauncher:
             m = T(s.pos + SIMD3(0, 0.1, 0)) * .rotationY(s.spin)
+        case .dish:
+            m = T(s.pos - SIMD3(0, 0.1, 0)) * .rotationY(s.spin)
         }
         // Lying umbrellas are always drawn closed.
         append(s.kind, color: s.color, on: s.kind == .umbrella ? false : s.on, at: m, seed: s.id,
-               highlighted: highlighted, into: &b, emitters: &emitters)
+               highlighted: highlighted, dish: s.dish, into: &b, emitters: &emitters)
     }
 
     /// A toy in an avatar's hand. `base` is the avatar's transform.
@@ -172,7 +231,7 @@ enum PropRender {
             append(.balloon, color: s.color, on: s.on, at: grip * T(0.05, 1.35, -0.05), seed: s.id,
                    stringLength: 1.13, into: &b, emitters: &emitters)
         } else {
-            append(s.kind, color: s.color, on: s.on, at: grip, seed: s.id, into: &b, emitters: &emitters)
+            append(s.kind, color: s.color, on: s.on, at: grip, seed: s.id, dish: s.dish, into: &b, emitters: &emitters)
         }
     }
 
@@ -197,6 +256,8 @@ enum PropRender {
             append(.sparkler, color: s.color, on: s.on, at: at(0.24, -0.36, 0.5) * .rotationX(0.7), seed: s.id, into: &b, emitters: &emitters)
         case .droneLauncher:
             append(.droneLauncher, color: s.color, on: false, at: at(0.22, -0.26, 0.55), seed: s.id, into: &b, emitters: &emitters)
+        case .dish:
+            append(.dish, color: s.color, on: false, at: at(0.2, -0.3, 0.55), seed: s.id, dish: s.dish, into: &b, emitters: &emitters)
         }
     }
 

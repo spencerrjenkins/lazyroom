@@ -32,6 +32,13 @@ struct EditPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if game.roomLock != .none {
+                    Label(game.roomLock == .running ? "A run is on: editing is paused." : "This layout is part of the challenge. Furniture and toys stay put; you can still rename it and change its colors, or generate a new one.",
+                          systemImage: "lock.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if game.roomLock == .none {
                 if let pid = game.selectedPropID, let st = game.propStates[pid] {
                     GroupBox("\(st.kind.emoji) \(st.kind.label)") {
                         Button(role: .destructive) { game.removeSelectedProp() } label: { Label("Remove", systemImage: "trash") }
@@ -59,16 +66,17 @@ struct EditPanel: View {
                     }
                 }
 
-                catalog("Add furniture", FurnitureKind.allCases.filter { !$0.spec.isEffect && !$0.isMazePiece })
-                catalog("Add effects", FurnitureKind.allCases.filter { $0.spec.isEffect && !$0.isMazePiece })
+                catalog("Add furniture", FurnitureKind.allCases.filter { !$0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece })
+                catalog("Add effects", FurnitureKind.allCases.filter { $0.spec.isEffect && !$0.isMazePiece && !$0.isArenaPiece })
                 catalog("Maze pieces", FurnitureKind.allCases.filter { $0.isMazePiece })
+                catalog("Obstacle pieces", FurnitureKind.allCases.filter { $0.isArenaPiece })
                 Text("A start pad plus a trophy turns any room into a timed course. Teleporters link to the other pad of the same color.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 GroupBox("Add toys") {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 6)], spacing: 6) {
-                        ForEach(PropKind.allCases) { k in
+                        ForEach(PropKind.allCases.filter { $0 != .dish }) { k in
                             Button { game.spawnProp(k) } label: {
                                 VStack(spacing: 3) {
                                     Text(k.emoji).font(.title3)
@@ -85,6 +93,7 @@ struct EditPanel: View {
                             .padding(.horizontal, 4)
                     }
                 }
+                }
 
                 if let room = game.currentRoom {
                     GroupBox("Room") {
@@ -92,7 +101,7 @@ struct EditPanel: View {
                             TextField("Name", text: $roomName)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit { game.updateRoomSettings { $0.name = roomName } }
-                            if room.maze == nil {
+                            if !room.isChallenge {
                                 Stepper(value: Binding(get: { Double(room.width) }, set: { v in game.updateRoomSettings { $0.width = Float(v) } }),
                                         in: Double(kRoomSizeRange.lowerBound)...Double(kRoomSizeRange.upperBound), step: 0.5) {
                                     Text("Width \(room.width, specifier: "%.1f") m")
@@ -102,7 +111,7 @@ struct EditPanel: View {
                                     Text("Depth \(room.depth, specifier: "%.1f") m")
                                 }
                             } else {
-                                Text("Maze rooms keep their size. Use New maze in the maze panel for a different one.")
+                                Text(room.arena != nil ? "Arenas keep their size. Use New arena in the arena panel for a different one." : "Maze rooms keep their size. Use New maze in the maze panel for a different one.")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -114,7 +123,7 @@ struct EditPanel: View {
                                 Button { showNewRoom = true } label: { Label("New room", systemImage: "plus") }
                                 Spacer()
                                 Button(role: .destructive) { confirmDelete = true } label: { Label("Delete", systemImage: "trash") }
-                                    .disabled(game.rooms.count <= 1)
+                                    .disabled(game.rooms.count <= 1 || game.roomLock == .running)
                             }
                         }
                         .padding(4)
@@ -142,6 +151,7 @@ struct NewRoomSheet: View {
     @ViewState private var name = ""
     @ViewState private var template = GameState.RoomTemplate.empty
     @ViewState private var mazeSize = MazeSize.medium
+    @ViewState private var arenaSize = ArenaSize.medium
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -160,10 +170,18 @@ struct NewRoomSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if template == .arena {
+                Picker("Size", selection: $arenaSize) {
+                    ForEach(ArenaSize.allCases) { Text($0.label).tag($0) }
+                }
+                Text("A challenge map: start a chase and flat-faced lurkers hunt everyone who joined. They only get faster. Sprint, jump low walls (they can't), crouch through gaps, grab energy drinks. Longest survivor wins.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Create & go there") { game.createRoom(name: name, template: template, mazeSize: mazeSize); dismiss() }
+                Button("Create & go there") { game.createRoom(name: name, template: template, mazeSize: mazeSize, arenaSize: arenaSize); dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -184,7 +202,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Graphics").font(.title2.bold())
+            Text("Settings").font(.title2.bold())
             HStack {
                 ForEach(RenderSettings.presets, id: \.0) { name, preset in
                     Button(name) {
@@ -223,6 +241,15 @@ struct SettingsSheet: View {
                         }
                     }
                     Toggle("Invert vertical look", isOn: $game.settings.invertY)
+                }
+                Section("Experimental") {
+                    Toggle("Unlimited drones (no maximum, they never power down)", isOn: Binding(
+                        get: { game.houseOptions.unlimitedDrones },
+                        set: { v in var o = game.houseOptions; o.unlimitedDrones = v; game.setHouseOptions(o) }))
+                    Text("For everyone in this house. Hundreds of drones will slow things down, and that is rather the point. Each person's still fires at most about 3 a second.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Power down every drone in the house", role: .destructive) { game.recallAllDrones() }
                 }
             }
             .formStyle(.grouped)

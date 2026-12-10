@@ -64,7 +64,7 @@ extension Room {
     /// Keeps the fastest `kMaxRecords` times.
     mutating func addRecord(_ r: MazeRecord) {
         records.append(r)
-        records.sort { $0.seconds < $1.seconds }
+        if arena != nil { records.sort { $0.seconds > $1.seconds } } else { records.sort { $0.seconds < $1.seconds } }
         if records.count > kMaxRecords { records.removeLast(records.count - kMaxRecords) }
     }
 }

@@ -38,6 +38,7 @@ struct AvatarProfile: Codable, Equatable {
     var face: FaceStyle
     var statusEmoji: String
     var statusText: String
+    var cat: CatProfile? = nil   // a companion that follows you around
 
     static let palette: [UInt32] = [0xE2574C, 0x4C8DE2, 0x52B865, 0xE2A93B, 0x9B5DE5, 0x2EC4B6, 0xF15BB5, 0x6C757D]
     static let skin: [UInt32] = [0xF5D3B5, 0xE0AC85, 0xC68B59, 0x8D5524, 0x5C3A21, 0xFFE0BD]
@@ -71,6 +72,7 @@ struct AvatarProfile: Codable, Equatable {
         p.bodyColor = bodyColor.sanitized()
         p.headColor = headColor.sanitized()
         p.hatColor = hatColor.sanitized()
+        p.cat = cat?.sanitized()
         return p
     }
 

@@ -36,7 +36,7 @@ struct Effect {
 
 /// Things you can pick up, throw and use.
 enum PropKind: String, Codable, CaseIterable, Identifiable {
-    case beachBall, frisbee, rubberDuck, balloon, umbrella, sparkler, droneLauncher
+    case beachBall, frisbee, rubberDuck, balloon, umbrella, sparkler, droneLauncher, dish
 
     var id: String { rawValue }
 
@@ -49,6 +49,7 @@ enum PropKind: String, Codable, CaseIterable, Identifiable {
         case .umbrella: return "Umbrella"
         case .sparkler: return "Sparkler"
         case .droneLauncher: return "Drone launcher"
+        case .dish: return "Dish"
         }
     }
 
@@ -61,6 +62,7 @@ enum PropKind: String, Codable, CaseIterable, Identifiable {
         case .umbrella: return "☂️"
         case .sparkler: return "🎇"
         case .droneLauncher: return "🚁"
+        case .dish: return "🍽️"
         }
     }
 
@@ -74,6 +76,7 @@ enum PropKind: String, Codable, CaseIterable, Identifiable {
         case .umbrella: return "open / close"
         case .sparkler: return "light / put out"
         case .droneLauncher: return "recall your drones"
+        case .dish: return "eat"
         }
     }
 
@@ -86,6 +89,7 @@ enum PropKind: String, Codable, CaseIterable, Identifiable {
         case .umbrella: return RGB(hex: 0x7B5EA7)
         case .sparkler: return RGB(hex: 0x9A9A9A)
         case .droneLauncher: return RGB(hex: 0xF26B1D)
+        case .dish: return RGB(hex: 0xF4F1EA)
         }
     }
 
@@ -98,6 +102,7 @@ enum PropKind: String, Codable, CaseIterable, Identifiable {
         case .umbrella: return PropPhysics(radius: 0.06, gravity: 9.8, restitution: 0.2, drag: 0.2, friction: 5.0, buoyancy: 0, throwSpeed: 5)
         case .sparkler: return PropPhysics(radius: 0.03, gravity: 9.8, restitution: 0.25, drag: 0.1, friction: 5.0, buoyancy: 0, throwSpeed: 6)
         case .droneLauncher: return PropPhysics(radius: 0.12, gravity: 9.8, restitution: 0.2, drag: 0.1, friction: 5.0, buoyancy: 0, throwSpeed: 5)
+        case .dish: return PropPhysics(radius: 0.13, gravity: 9.8, restitution: 0.15, drag: 0.1, friction: 6.0, buoyancy: 0, throwSpeed: 8)
         }
     }
 }
@@ -121,6 +126,7 @@ struct Prop: Codable, Equatable, Identifiable {
     var pos: SIMD3<Float>
     var holder: UInt32 = 0   // peer id, 0 = lying around
     var on = false           // umbrella open, sparkler lit
+    var dish: Dish? = nil    // what's on the plate (kind == .dish)
 
     func sanitized(in room: Room) -> Prop {
         var p = self

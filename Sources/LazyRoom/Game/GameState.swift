@@ -18,6 +18,9 @@ final class AvatarState {
     var emote: Emote = .none
     var emoteStart: Double = 0
     var emoteSeq = false
+    var crouching = false
+    var sprinting = false
+    var crouchAmount: Float = 0        // smoothed 0...1, for drawing
 
     var bubbleText: String?
     var bubbleToken = 0
@@ -36,9 +39,15 @@ final class AvatarState {
         walking = pose.walking
         emote = pose.emote
         emoteSeq = pose.emoteSeq
+        crouching = pose.crouching
+        sprinting = pose.sprinting
+        crouchAmount = pose.crouching ? 1 : 0
     }
 
-    var pose: Pose { Pose(x: pos.x, y: pos.y, z: pos.z, yaw: wrapAngle(yaw), flags: Pose.flags(walking: walking, emote: emote, seq: emoteSeq)) }
+    var pose: Pose {
+        Pose(x: pos.x, y: pos.y, z: pos.z, yaw: wrapAngle(yaw),
+             flags: Pose.flags(walking: walking, emote: emote, seq: emoteSeq, crouching: crouching, sprinting: sprinting))
+    }
 
     /// A timed emote (wave, jump, dance) is still playing.
     func emoteBusy(at now: Double) -> Bool {
@@ -111,8 +120,10 @@ final class PropState {
     var target: SIMD3<Float>
     var orientation = simd_quatf(angle: 0, axis: [0, 1, 0])
     var spin: Float
+    var dish: Dish?
 
     init(_ p: Prop) {
+        dish = p.dish
         id = p.id
         kind = p.kind
         color = p.color
@@ -181,7 +192,7 @@ enum Key {
     static let space: UInt16 = 49, ret: UInt16 = 36, esc: UInt16 = 53, del: UInt16 = 51, fwdDel: UInt16 = 117
     static let e: UInt16 = 14, r: UInt16 = 15, b: UInt16 = 11, v: UInt16 = 9
     static let one: UInt16 = 18, two: UInt16 = 19, three: UInt16 = 20
-    static let g: UInt16 = 5, f: UInt16 = 3, t: UInt16 = 17, q: UInt16 = 12
+    static let g: UInt16 = 5, f: UInt16 = 3, t: UInt16 = 17, q: UInt16 = 12, m: UInt16 = 46
 }
 
 final class GameState: ObservableObject {
@@ -199,20 +210,31 @@ final class GameState: ObservableObject {
     @Published var editMode = false {
         didSet {
             guard oldValue != editMode else { return }   // e.g. leaving sets it false again: no cursor games
+            if editMode && roomLock == .running {
+                editMode = false
+                note("No editing while a run is on. It wouldn't be fair!")
+                return
+            }
             cancelWalk()
             if !editMode { selectedItemID = nil; selectedPropID = nil }
             view?.updateMouseCapture()   // editing needs a visible cursor
             touchRoom()
         }
     }
-    @Published var selectedItemID: UInt32? { didSet { if oldValue != selectedItemID { touchRoom() } } }
+    @Published var selectedItemID: UInt32? {
+        didSet {
+            // Nothing can be selected unless it could also be edited.
+            if selectedItemID != nil && (!editMode || roomLock != .none) { selectedItemID = nil }
+            if oldValue != selectedItemID { touchRoom() }
+        }
+    }
     @Published var lobbyMessage: String?
     @Published var settings = RenderSettings.load() { didSet { settings.save(); view?.applySettings() } }
     @Published var hosting: (port: UInt16, address: String?)?
     /// The household's shared secret (formatted XXXX-XXXX-XXXX, or "" if none yet).
     /// Hosting uses it (making one up if needed); joining needs the same one.
     @Published var houseCode: String = GameState.loadHouseCode()
-    private var lastPokeAlert: Double = -100
+    var lastPokeAlert: Double = -100
     @Published var chatFocusRequest = 0
     @Published var fps = 0
     /// First-person camera: you see through your avatar's eyes and don't see yourself.
@@ -242,38 +264,97 @@ final class GameState: ObservableObject {
     @Published var heldKind: PropKind?                 // what I'm holding (drives the HUD)
     @Published var selectedPropID: UInt32? { didSet { if oldValue != selectedPropID { wake() } } }
     @Published var charging = false                    // holding the throw button
-    private(set) var heldID: UInt32?
-    private var throwChargeStart: Double?
-    private var grabTarget: UInt32?
-    private var myVelocity = SIMD3<Float>(0, 0, 0)
+    var heldID: UInt32?
+    var throwChargeStart: Double?
+    var grabTarget: UInt32?
+    var myVelocity = SIMD3<Float>(0, 0, 0)
     let epoch = CACurrentMediaTime()                    // particle clock origin
     var keys = Set<UInt16>()
 
+    // Moving your feet: jumps, stances, and whether a held key is really still held.
+    var vertVel: Float = 0
+    var jumpBufferedAt: Double = -10
+    var shiftHeld = false
+    var ctrlHeld = false
+    var sprintLatched = false
+    var lastForwardTap: Double = -10
+    var eyeHeight: Float = kEyeStanding
+    var fovKick: Float = 0
+    /// Asks the system whether a key is physically down (set by GameView; tests supply their own).
+    var keyIsDown: ((UInt16) -> Bool)?
+    var keyTrust = Set<UInt16>()
+    var keyPressedAt: [UInt16: Double] = [:]
+
+    // Panels and things you can walk up to and use.
+    @Published var panel: GamePanel? { didSet { if oldValue != panel { panelChanged() } } }
+    @Published var nearbyHint: String?
+    var interactTarget: UInt32?
+    var interactCache: (key: Int, items: [RoomItem])?
+
+    // House options and locks.
+    @Published var houseOptions = HouseOptions()
+    @Published var soloRunners: [UInt32: Set<UInt32>] = [:]
+
+    // Computers.
+    @Published var arcadeTables: [UInt32: ArcadeTable] = [:]
+    @Published var arcadeViews: [UInt32: ArcadeSeatView] = [:]
+    @Published var openTable: UInt32?
+    @Published var pendingInvite: ArcadeInvite?
+
+    // Pool.
+    @Published var poolInfos: [UInt32: PoolInfo] = [:]         // by table
+    var poolBalls: [UInt32: [PoolBallState]] = [:]
+    @Published var poolAiming: UInt32?
+    var poolAim = PoolAim()
+    var poolCam: (eye: SIMD3<Float>, look: SIMD3<Float>)?
+    @Published var crackStart: Double?
+    @Published var poolBanner: PoolBanner?
+    var poolCache: (key: Int, tables: [RoomItem])?
+
+    // Cooking.
+    @Published var basket: [Ingredient] = []
+    @Published var stoveStates: [UInt32: StoveClientState] = [:]
+
+    // Cats.
+    var cats: [UInt32: CatState] = [:]
+
+    // Chase arenas.
+    var lurkers: [UInt32: LurkerState] = [:]
+    var consumedPickups: [UInt32: Set<UInt32>] = [:]
+    var pickupSentAt: [UInt32: Double] = [:]
+    @Published var jumpScare: JumpScare?
+    @Published var dangerLevel: Float = 0
+    @Published var staminaShown: Float = 1
+    var stamina: Float = 1
+    var staminaEmptyAt: Double = -10
+    var sprintBonusUntil: Double = 0
+    let growl = GrowlSynth()
+
     // Click-to-walk: a pathfound list of waypoints, plus what to do on arrival.
-    private var path: [SIMD2<Float>] = []
+    var path: [SIMD2<Float>] = []
     /// When room settings last changed here; the host's moved furniture and toys follow a moment later.
-    private var roomResizedAt: Double = 0
+    var roomResizedAt: Double = 0
     /// Still walking somewhere or being shoved (tests: others legitimately see a slightly older spot).
     var isMoving: Bool { !path.isEmpty || sitTarget != nil || simd_length(knock) > 0.01 || !keys.isEmpty }
-    private var pathGoal: SIMD2<Float>?
-    private var pathReplans = 0
-    private var progressBest: Float = .infinity
-    private var progressTimer: Float = 0
-    private var sitTarget: (pos: SIMD2<Float>, height: Float, yaw: Float)?
-    private var navCache: (key: Int, grid: NavGrid)?
-    private var lastNote: (String, Double) = ("", 0)
-    private var knock = SIMD2<Float>(0, 0)            // shove from a drone, decays
-    private var lastCameraInput: Double = -1          // orbit / look / zoom: draw at full rate meanwhile
+    var pathGoal: SIMD2<Float>?
+    var pathReplans = 0
+    var progressBest: Float = .infinity
+    var progressTimer: Float = 0
+    var sitTarget: (pos: SIMD2<Float>, height: Float, yaw: Float)?
+    var navCache: (key: Int, grid: NavGrid)?
+    var lastNote: (String, Double) = ("", 0)
+    var knock = SIMD2<Float>(0, 0)            // shove from a drone, decays
+    var lastCameraInput: Double = -1          // orbit / look / zoom: draw at full rate meanwhile
 
     // Mazes
     @Published var races: [UInt32: RaceInfo] = [:]   // by room
     @Published var mazeTimer: MazeTimer = .idle
     @Published var dismissedInvites = Set<UInt32>()
-    private var raceFinishSent = false
-    private var raceFinishSentAt: Double = 0
-    private(set) var mazeForcedFP = false
-    private var fpBeforeMaze = false
-    private var teleportLock: UInt32?                // the pad we arrived on; must step off before it works again
+    var raceFinishSent = false
+    var raceFinishSentAt: Double = 0
+    var mazeForcedFP = false
+    var fpBeforeMaze = false
+    var teleportLock: UInt32?                // the pad we arrived on; must step off before it works again
 
     // Drones
     var drones: [UInt32: DroneState] = [:]
@@ -283,27 +364,27 @@ final class GameState: ObservableObject {
     var camDist: Float = 8
     var fpPitch: Float = -0.12          // first-person look up/down
     @Published var mouseCaptured = false
-    private var zoomPush: Float = 0     // zooming past the limits switches camera mode
+    var zoomPush: Float = 0     // zooming past the limits switches camera mode
     var camTarget = SIMD3<Float>(0, 1, 0)
     var aspect: Float = 1.5
-    private(set) var eye = SIMD3<Float>(0, 5, 8)
-    private(set) var viewProj = M4.identity
-    private(set) var camRight = SIMD3<Float>(1, 0, 0)
-    private(set) var camUp = SIMD3<Float>(0, 1, 0)
-    private(set) var camForward = SIMD3<Float>(0, 0, -1)
-    private(set) var roomRevision = 0
-    private var lastSentPose: Pose?
-    private var lastSendTime: Double = 0
-    private var lastItemSend: Double = 0
+    var eye = SIMD3<Float>(0, 5, 8)
+    var viewProj = M4.identity
+    var camRight = SIMD3<Float>(1, 0, 0)
+    var camUp = SIMD3<Float>(0, 1, 0)
+    var camForward = SIMD3<Float>(0, 0, -1)
+    var roomRevision = 0
+    var lastSentPose: Pose?
+    var lastSendTime: Double = 0
+    var lastItemSend: Double = 0
     /// Latest unsent change per piece of furniture (a drag sends at most ~15/s).
-    private var pendingItems: [UInt32: (room: UInt32, item: RoomItem)] = [:]
-    private var saveScheduled = false
+    var pendingItems: [UInt32: (room: UInt32, item: RoomItem)] = [:]
+    var saveScheduled = false
     /// Off for offline demo/test states, which must never overwrite the real saved house.
-    private var persistWorld = true
+    var persistWorld = true
 
     weak var view: GameView?
-    private var server: RoomServer?
-    private var client: RoomClient?
+    var server: RoomServer?
+    var client: RoomClient?
 
     var me: AvatarState? { avatars[myID] }
     var currentRoom: Room? { rooms.first { $0.id == currentRoomID } }
@@ -311,14 +392,14 @@ final class GameState: ObservableObject {
 
     func wake() { view?.wake() }
 
-    private func touchRoom() {
+    func touchRoom() {
         roomRevision &+= 1
         wake()
     }
 
     // MARK: - Connecting
 
-    private static let codeKey = "lazyroom.houseCode"
+    static let codeKey = "lazyroom.houseCode"
 
     static func loadHouseCode() -> String {
         if let env = ProcessInfo.processInfo.environment["LAZYROOM_CODE"], let c = HouseCode.normalize(env) { return HouseCode.format(c) }
@@ -365,7 +446,7 @@ final class GameState: ObservableObject {
         connect(to: endpoint, label: label)
     }
 
-    private func connect(to endpoint: NWEndpoint, label: String) {
+    func connect(to endpoint: NWEndpoint, label: String) {
         phase = .connecting("Knocking on \(label)…")
         lobbyMessage = nil
         profile.save()
@@ -375,6 +456,8 @@ final class GameState: ObservableObject {
         c.onSnapshot = { [weak self] in self?.applySnapshot($0) }
         c.onProps = { [weak self] in self?.applyPropPositions($0) }
         c.onDrones = { [weak self] in self?.applyDrones($0) }
+        c.onLurkers = { [weak self] in self?.applyLurkers($0) }
+        c.onPool = { [weak self] in self?.applyPoolFrame($0) }
         c.onDisconnect = { [weak self] reason in
             self?.disconnect(reason: reason ?? "Disconnected from the host.")
         }
@@ -383,7 +466,7 @@ final class GameState: ObservableObject {
 
     func leave() { disconnect(reason: nil) }
 
-    private func disconnect(reason: String?) {
+    func disconnect(reason: String?) {
         // Edits from the last moment (a save is pending) would be lost with the rooms below.
         if saveScheduled && persistWorld && !rooms.isEmpty { WorldStore.save(rooms) }
         saveScheduled = false
@@ -409,6 +492,7 @@ final class GameState: ObservableObject {
         drones.removeAll()
         bursts.removeAll()
         mazeTimer = .idle
+        resetFeatureState()
         if mazeForcedFP {
             mazeForcedFP = false
             firstPerson = fpBeforeMaze
@@ -426,7 +510,7 @@ final class GameState: ObservableObject {
 
     // MARK: - Server messages
 
-    private func handle(_ msg: ServerMsg) {
+    func handle(_ msg: ServerMsg) {
         switch msg {
         case let .welcome(yourID, house, rooms, peers):
             myID = yourID
@@ -444,7 +528,7 @@ final class GameState: ObservableObject {
             let old = rooms.first { $0.id == r.id }
             if let i = rooms.firstIndex(where: { $0.id == r.id }) { rooms[i] = r } else if rooms.count < kMaxRooms { rooms.append(r) } else { return }
             if r.id == currentRoomID {
-                if let old, r.maze != nil, old.maze?.seed != r.maze?.seed {
+                if let old, r.isChallenge, old.maze?.seed != r.maze?.seed || old.arena?.seed != r.arena?.seed {
                     // Someone generated a brand-new maze here: everyone starts over at the new start pad.
                     rebuildProps()
                     roomEntered()
@@ -453,9 +537,10 @@ final class GameState: ObservableObject {
                         me.targetPos = me.pos
                         me.yaw = st.angle
                         me.targetYaw = st.angle
+                        vertVel = 0
                         snapCamera()
                     }
-                    addSystem("🧩 A brand-new maze! Everyone's back on the start pad.")
+                    addSystem(r.arena != nil ? "👹 A brand-new arena! Everyone's back on the start pad." : "🧩 A brand-new maze! Everyone's back on the start pad.")
                 }
                 if let sel = selectedItemID, !r.items.contains(where: { $0.id == sel }) { selectedItemID = nil }
                 for st in propStates.values where !r.props.contains(where: { $0.id == st.id }) { propStates[st.id] = nil }
@@ -555,7 +640,7 @@ final class GameState: ObservableObject {
             addSystem("👉 \(name) poked you!")
             Sfx.play("Glass")
             NSApp?.requestUserAttention(.informationalRequest)
-            me.map { setEmote(.jump, on: $0) }
+            jump()
         case let .propUpserted(rid, prop):
             guard let ri = rooms.firstIndex(where: { $0.id == rid }) else { return }
             let prop = prop.sanitized(in: rooms[ri])
@@ -567,6 +652,7 @@ final class GameState: ObservableObject {
                     st.holder = prop.holder
                     st.on = prop.on
                     st.color = prop.color
+                    st.dish = prop.dish
                     st.target = prop.pos
                     if wasHeld && prop.holder == 0 { st.pos = prop.pos }   // thrown: start from the hand, don't glide
                 } else {
@@ -594,6 +680,10 @@ final class GameState: ObservableObject {
                 if let a = avatars[st.holder] { showBubble(a, "Squeak! 🦆", seconds: 1.5) }
             } else if event == "fire" {
                 play("Bottle", at: at)
+            } else if event == "eat" {
+                play("Pop", at: at)
+                if let a = avatars[st.holder], let dish = st.dish { showBubble(a, dish.eatLine, seconds: 3) }
+                bursts.append(Burst(pos: at + SIMD3(0, 1.3, 0), color: st.dish?.kind.mainColor ?? st.color, start: CACurrentMediaTime()))
             }
         case let .mazeRace(rid, race):
             let old = races[rid]?.race
@@ -623,13 +713,15 @@ final class GameState: ObservableObject {
             wake()
         case .error(let text):
             lobbyMessage = text
+        default:
+            handleFeature(msg)
         }
     }
 
     // MARK: - Rooms, mazes and races
 
     /// Called whenever we arrive in a room (or the room we're in gets rebuilt).
-    private func roomEntered() {
+    func roomEntered() {
         cancelWalk()
         knock = .zero
         drones.removeAll()
@@ -637,11 +729,14 @@ final class GameState: ObservableObject {
         teleportLock = nil
         raceFinishSent = false
         setTimer(.idle)
-        if currentRoom?.maze != nil {
+        roomEnteredFeatures()
+        if currentRoom?.isChallenge == true {
             if !mazeForcedFP {
                 fpBeforeMaze = firstPerson
                 mazeForcedFP = true
-                addSystem("🧩 A maze! It's first person only in here. Step off the green pad to start the clock, find the golden trophy. Glowing pads in dead ends are teleporters: some are shortcuts, some aren't.")
+                addSystem(currentRoom?.arena != nil
+                    ? "👹 A chase arena! Start a chase and everyone in it runs for their life. Double-tap W to sprint, jump the low orange walls, crouch through the green-lit gaps. Longest survivor wins."
+                    : "🧩 A maze! It's first person only in here. Step off the green pad to start the clock, find the golden trophy. Glowing pads in dead ends are teleporters: some are shortcuts, some aren't.")
             }
             if !firstPerson { firstPerson = true }
         } else if mazeForcedFP {
@@ -663,16 +758,20 @@ final class GameState: ObservableObject {
             && !r.race.finishers.contains { $0.id == myID }
     }
 
-    private func raceChanged(_ rid: UInt32, old: MazeRace?, new: MazeRace?) {
+    func raceChanged(_ rid: UInt32, old: MazeRace?, new: MazeRace?) {
         let roomName = rooms.first { $0.id == rid }?.name ?? "the maze"
         guard let new else { return }
         let mine = new.participants.contains(myID)
+        enforceEditLock()
+        let isArena = rooms.first { $0.id == rid }?.arena != nil
         if old == nil && new.phase == .lobby {
             dismissedInvites.remove(rid)
             if new.organizer == myID {
-                addSystem("🏁 You started a race! Everyone's been invited; it begins in \(Int(kRaceLobbySeconds)) seconds.")
+                addSystem(isArena ? "👹 You started a chase! Everyone's been invited; it begins in \(Int(kRaceLobbySeconds)) seconds."
+                                  : "🏁 You started a race! Everyone's been invited; it begins in \(Int(kRaceLobbySeconds)) seconds.")
             } else {
-                addSystem("🏁 \(new.organizerName) is starting a maze race in \(roomName)! Hit Join to race.")
+                addSystem(isArena ? "👹 \(new.organizerName) is starting a chase in \(roomName)! Hit Join to run for your life."
+                                  : "🏁 \(new.organizerName) is starting a maze race in \(roomName)! Hit Join to race.")
                 Sfx.play("Glass")
                 NSApp?.requestUserAttention(.informationalRequest)
             }
@@ -691,6 +790,11 @@ final class GameState: ObservableObject {
                 me.yaw = st.angle
                 me.targetYaw = st.angle
                 if me.emote == .sit { me.emote = .none }
+                vertVel = 0
+                stamina = 1
+                sprintBonusUntil = 0
+                if panel != nil { panel = nil }
+                if poolAiming != nil { closePool() }
                 snapCamera()
             }
             Sfx.play("Tink")
@@ -704,11 +808,19 @@ final class GameState: ObservableObject {
         if new.finishers.count > before {
             for (k, f) in new.finishers.enumerated().dropFirst(before) {
                 let place = ["🥇", "🥈", "🥉"].indices.contains(k) ? ["🥇", "🥈", "🥉"][k] : "#\(k + 1)"
-                addSystem("\(place) \(f.id == myID ? "You" : f.name) finished in \(formatTime(f.seconds))!")
+                if isArena {
+                    addSystem("👹 \(f.id == myID ? "You" : f.name) lasted \(formatTime(f.seconds)).")
+                } else {
+                    addSystem("\(place) \(f.id == myID ? "You" : f.name) finished in \(formatTime(f.seconds))!")
+                }
             }
         }
         if new.phase == .done && old?.phase == .running {
-            addSystem(new.finishers.isEmpty ? "🏁 Race over: nobody found the trophy in time!" : "🏁 Race over!")
+            if isArena {
+                addSystem("👹 Chase over!")
+            } else {
+                addSystem(new.finishers.isEmpty ? "🏁 Race over: nobody found the trophy in time!" : "🏁 Race over!")
+            }
         }
     }
 
@@ -721,19 +833,25 @@ final class GameState: ObservableObject {
 
     func newMaze(_ size: MazeSize) { client?.send(.regenMaze(room: currentRoomID, size: size.rawValue)) }
 
-    private func setTimer(_ t: MazeTimer) {
-        if mazeTimer != t { mazeTimer = t }
+    func setTimer(_ t: MazeTimer) {
+        guard mazeTimer != t else { return }
+        var wasRunning = false, isRunning = false
+        if case .running = mazeTimer { wasRunning = true }
+        if case .running = t { isRunning = true }
+        mazeTimer = t
+        // A timed run locks the course for everyone until it ends.
+        if wasRunning != isRunning { client?.send(.soloRun(room: currentRoomID, running: isRunning)) }
     }
 
     /// A system message, but not the same one over and over.
-    private func note(_ text: String) {
+    func note(_ text: String) {
         let now = CACurrentMediaTime()
         if lastNote.0 == text && now - lastNote.1 < 4 { return }
         lastNote = (text, now)
         addSystem(text)
     }
 
-    private func applyDrones(_ entries: [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) {
+    func applyDrones(_ entries: [(id: UInt32, owner: UInt32, pos: SIMD3<Float>)]) {
         let now = CACurrentMediaTime()
         for e in entries {
             if let d = drones[e.id] {
@@ -746,12 +864,12 @@ final class GameState: ObservableObject {
         wake()
     }
 
-    private func addSystem(_ text: String) {
+    func addSystem(_ text: String) {
         chatLog.append(ChatLine(who: nil, color: nil, text: text, roomNote: nil))
         if chatLog.count > 200 { chatLog.removeFirst(chatLog.count - 200) }
     }
 
-    private func showBubble(_ a: AvatarState, _ text: String, seconds: Double? = nil) {
+    func showBubble(_ a: AvatarState, _ text: String, seconds: Double? = nil) {
         a.bubbleText = text.count > 140 ? String(text.prefix(140)) + "…" : text
         a.bubbleToken += 1
         let token = a.bubbleToken
@@ -764,14 +882,14 @@ final class GameState: ObservableObject {
         wake()
     }
 
-    private func place(_ a: AvatarState, _ pose: Pose) {
+    func place(_ a: AvatarState, _ pose: Pose) {
         a.pos = SIMD3(pose.x, pose.y, pose.z)
         a.targetPos = a.pos
         a.yaw = pose.yaw
         a.targetYaw = pose.yaw
     }
 
-    private func rebuildAvatars() {
+    func rebuildAvatars() {
         avatars.removeAll()
         for p in peers.values where p.roomID == currentRoomID {
             avatars[p.id] = AvatarState(id: p.id, profile: p.profile, pose: p.pose)
@@ -781,7 +899,7 @@ final class GameState: ObservableObject {
         touchRoom()
     }
 
-    private func rebuildProps() {
+    func rebuildProps() {
         propStates.removeAll()
         for p in currentRoom?.props ?? [] { propStates[p.id] = PropState(p) }
         selectedPropID = nil
@@ -789,14 +907,14 @@ final class GameState: ObservableObject {
         refreshHeld()
     }
 
-    private func refreshHeld() {
+    func refreshHeld() {
         let mine = propStates.values.first { $0.holder == myID && myID != 0 }
         heldID = mine?.id
         if heldKind != mine?.kind { heldKind = mine?.kind }
         if mine == nil { cancelThrowCharge() }
     }
 
-    private func applyPropPositions(_ entries: [(UInt32, SIMD3<Float>)]) {
+    func applyPropPositions(_ entries: [(UInt32, SIMD3<Float>)]) {
         var changed = false
         for (id, p) in entries {
             guard let st = propStates[id], st.holder == 0 else { continue }
@@ -807,14 +925,14 @@ final class GameState: ObservableObject {
     }
 
     /// Plays a system sound, quieter the farther away it happens.
-    private func play(_ name: String, at p: SIMD3<Float>) {
+    func play(_ name: String, at p: SIMD3<Float>) {
         guard !Sfx.muted, let snd = NSSound(named: name)?.copy() as? NSSound else { return }
         let d = me.map { simd_distance($0.pos, p) } ?? 0
         snd.volume = max(0.12, 1 - d / 12)
         snd.play()
     }
 
-    private func applySnapshot(_ entries: [(UInt32, Pose)]) {
+    func applySnapshot(_ entries: [(UInt32, Pose)]) {
         let now = CACurrentMediaTime()
         var changed = false
         for (id, pose) in entries where id != myID {
@@ -822,6 +940,8 @@ final class GameState: ObservableObject {
             a.targetPos = SIMD3(pose.x, pose.y, pose.z)
             a.targetYaw = pose.yaw
             a.walking = pose.walking
+            a.crouching = pose.crouching
+            a.sprinting = pose.sprinting
             a.lastHeard = now
             if pose.emote != a.emote || pose.emoteSeq != a.emoteSeq {
                 a.emote = pose.emote
@@ -840,7 +960,7 @@ final class GameState: ObservableObject {
         WorldStore.flush()
     }
 
-    private func saveWorldSoon() {
+    func saveWorldSoon() {
         guard persistWorld, !saveScheduled else { return }
         saveScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
@@ -858,7 +978,7 @@ final class GameState: ObservableObject {
         client?.send(.chat(t))
     }
 
-    private var lastPokeSent: Double = -100
+    var lastPokeSent: Double = -100
     func poke(_ id: UInt32) {
         let now = CACurrentMediaTime()
         guard now - lastPokeSent > 4 else { note("Easy! One poke every few seconds."); return }
@@ -889,10 +1009,11 @@ final class GameState: ObservableObject {
     func emote(_ e: Emote) {
         guard let me else { return }
         if e == .sit { toggleSit(); return }
+        if e == .jump { jump(); return }
         setEmote(e, on: me)
     }
 
-    private func setEmote(_ e: Emote, on a: AvatarState) {
+    func setEmote(_ e: Emote, on a: AvatarState) {
         let now = CACurrentMediaTime()
         if a.emoteBusy(at: now) { return }   // let the current animation finish first
         if a.emote == .sit { standUp(a) }
@@ -918,13 +1039,14 @@ final class GameState: ObservableObject {
         if let best { sit(me, best) } else { addSystem("Nothing to sit on nearby. Walk up to a couch, chair, bed or beanbag.") }
     }
 
-    private func sit(_ a: AvatarState, _ s: (pos: SIMD2<Float>, height: Float, yaw: Float)) {
+    func sit(_ a: AvatarState, _ s: (pos: SIMD2<Float>, height: Float, yaw: Float)) {
         a.pos = SIMD3(s.pos.x, s.height - 0.34, s.pos.y)
         a.targetPos = a.pos
         a.yaw = s.yaw
         a.targetYaw = s.yaw
         a.emote = .sit
         a.walking = false
+        if a.id == myID { vertVel = 0 }
         if firstPerson && a.id == myID {
             camYaw = wrapAngle(s.yaw + .pi)   // look where the seat faces
             fpPitch = -0.12
@@ -933,7 +1055,7 @@ final class GameState: ObservableObject {
         wake()
     }
 
-    private func standUp(_ a: AvatarState) {
+    func standUp(_ a: AvatarState) {
         a.pos.y = 0
         a.emote = .none
         // Step off the seat to the front, then out of anything solid (the seat itself).
@@ -1007,6 +1129,7 @@ final class GameState: ObservableObject {
         }
         if raceFrozen { return }
         if swat(o, d) { return }
+        if petCat(o, d) { return }
         // Toys: grab if close, otherwise walk over and grab on arrival.
         if let pid = pickProp(o, d), let st = propStates[pid] {
             if simd_distance(SIMD2(st.pos.x, st.pos.z), SIMD2(me.pos.x, me.pos.z)) < 2.2 {
@@ -1023,6 +1146,11 @@ final class GameState: ObservableObject {
             touchRoom()
             client?.send(.upsertItem(room: currentRoomID, item: rooms[ri].items[ii]))
             saveWorldSoon()
+            return
+        }
+        // Computers, the fridge, the stove, the pool table: walk up and use.
+        if let id = pickItem(o, d, room), let item = room.items.first(where: { $0.id == id }), item.kind.interaction != nil {
+            walkAndUse(item)
             return
         }
         // Seats: walk up to the front of the seat, then sit.
@@ -1046,7 +1174,7 @@ final class GameState: ObservableObject {
         return swat(o, d)
     }
 
-    private func swat(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> Bool {
+    func swat(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> Bool {
         guard let me else { return false }
         var best: (UInt32, Float)?
         for dr in drones.values {
@@ -1078,27 +1206,32 @@ final class GameState: ObservableObject {
         pathGoal = nil
         sitTarget = nil
         grabTarget = nil
+        interactTarget = nil
     }
 
-    private func navGrid(_ room: Room) -> NavGrid {
+    func navGrid(_ room: Room) -> NavGrid {
         if let c = navCache, c.key == roomRevision { return c.grid }
         let g = NavGrid(room: room)
         navCache = (roomRevision, g)
         return g
     }
 
-    private func resetProgress() {
+    func resetProgress() {
         progressBest = .infinity
         progressTimer = 0
     }
 
     /// Plans a route around furniture to `goal`. Returns false (and says why) if there's none.
     @discardableResult
-    private func startWalk(to goal: SIMD2<Float>) -> Bool {
+    func startWalk(to goal: SIMD2<Float>) -> Bool {
         guard let room = currentRoom, let me else { return false }
         let here = SIMD2(me.pos.x, me.pos.z)
         guard let route = navGrid(room).findPath(from: here, to: goal) else {
             note("Can't find a way there.")
+            return false
+        }
+        if room.arena != nil, racing {
+            note("No autopilot while something's chasing you. Run (WASD)!")
             return false
         }
         if room.maze != nil {
@@ -1117,7 +1250,7 @@ final class GameState: ObservableObject {
         return true
     }
 
-    private func pickProp(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> UInt32? {
+    func pickProp(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> UInt32? {
         var best: (UInt32, Float)?
         for st in propStates.values where st.holder == 0 {
             // Generous hit spheres: toys are small.
@@ -1137,6 +1270,7 @@ final class GameState: ObservableObject {
     // MARK: - Toys
 
     func spawnProp(_ kind: PropKind) {
+        guard roomLock == .none else { lockedNote(); return }
         guard let me, (currentRoom?.props.count ?? 0) < kMaxPropsPerRoom else { return }
         let fwd = SIMD2(sin(me.yaw), cos(me.yaw))
         let p = SIMD2(me.pos.x, me.pos.z) + fwd * 1.2
@@ -1145,12 +1279,14 @@ final class GameState: ObservableObject {
     }
 
     func removeSelectedProp() {
+        guard roomLock == .none else { lockedNote(); return }
         guard let id = selectedPropID else { return }
         client?.send(.removeProp(room: currentRoomID, prop: id))
         selectedPropID = nil
     }
 
     func removeAllProps() {
+        guard roomLock == .none else { lockedNote(); return }
         for id in propStates.keys { client?.send(.removeProp(room: currentRoomID, prop: id)) }
     }
 
@@ -1180,6 +1316,7 @@ final class GameState: ObservableObject {
 
     /// Throwing: hold T (or the mouse button in first person) to wind up; longer = farther.
     func beginThrowCharge() {
+        if poolAiming != nil { return }
         if heldKind == .droneLauncher { fireDrone(); return }   // the launcher fires instead of being thrown
         guard heldID != nil, throwChargeStart == nil else { return }
         throwChargeStart = CACurrentMediaTime()
@@ -1229,7 +1366,10 @@ final class GameState: ObservableObject {
     /// Called for every key release anywhere in the app (see GameView's key monitor).
     func keyReleased(_ code: UInt16) {
         keys.remove(code)
+        keyTrust.remove(code)
         if code == Key.t { releaseThrow() }
+        if code == Key.space { poolChargeEnd() }
+        if !keys.contains(Key.w) && !keys.contains(Key.up) { sprintLatched = false }
         wake()
     }
 
@@ -1238,12 +1378,13 @@ final class GameState: ObservableObject {
     var hasAmbientEffects: Bool {
         if currentRoom?.items.contains(where: { $0.kind.spec.isEffect && $0.isOn }) == true { return true }
         if !drones.isEmpty { return true }
+        if featuresAnimating { return true }
         return propStates.values.contains { $0.kind == .sparkler && $0.on }
     }
 
     /// Edit mode drag: returns the grabbed item id and offset from its center.
     func beginItemDrag(ndc: SIMD2<Float>) -> (UInt32, SIMD2<Float>)? {
-        guard editMode, let room = currentRoom else { return nil }
+        guard editMode, roomLock == .none, let room = currentRoom else { return nil }
         let (o, d) = ray(ndc)
         guard let id = pickItem(o, d, room), let item = room.items.first(where: { $0.id == id }), let hit = floorHit(o, d) else { return nil }
         selectedItemID = id
@@ -1252,7 +1393,7 @@ final class GameState: ObservableObject {
 
     func dragItem(_ id: UInt32, offset: SIMD2<Float>, ndc: SIMD2<Float>, snap: Bool) {
         let (o, d) = ray(ndc)
-        guard editMode, let ri = currentRoomIndex, let ii = rooms[ri].items.firstIndex(where: { $0.id == id }) else {
+        guard editMode, roomLock == .none, let ri = currentRoomIndex, let ii = rooms[ri].items.firstIndex(where: { $0.id == id }) else {
             // Deleted (by us or someone else) or the room changed mid-drag: don't bring it back.
             pendingItems[id] = nil
             return
@@ -1274,7 +1415,7 @@ final class GameState: ObservableObject {
         saveWorldSoon()
     }
 
-    private func sendItemThrottled(_ item: RoomItem) {
+    func sendItemThrottled(_ item: RoomItem) {
         let wasEmpty = pendingItems.isEmpty
         pendingItems[item.id] = (currentRoomID, item)
         if CACurrentMediaTime() - lastItemSend > 1.0 / 15 {
@@ -1287,7 +1428,7 @@ final class GameState: ObservableObject {
 
     /// Sends every piece of furniture with an unsent change (each once, its latest state),
     /// skipping any that were deleted meanwhile.
-    private func flushPendingItems() {
+    func flushPendingItems() {
         guard !pendingItems.isEmpty else { return }
         lastItemSend = CACurrentMediaTime()
         let pending = pendingItems
@@ -1299,7 +1440,7 @@ final class GameState: ObservableObject {
         }
     }
 
-    private func ray(_ ndc: SIMD2<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
+    func ray(_ ndc: SIMD2<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
         let inv = viewProj.inverse
         var a = inv * SIMD4(ndc.x, ndc.y, 0, 1)
         var b = inv * SIMD4(ndc.x, ndc.y, 1, 1)
@@ -1308,13 +1449,13 @@ final class GameState: ObservableObject {
         return (o, simd_normalize(SIMD3(b.x, b.y, b.z) - o))
     }
 
-    private func floorHit(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> SIMD2<Float>? {
+    func floorHit(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> SIMD2<Float>? {
         guard d.y < -1e-4 else { return nil }
         let t = -o.y / d.y
         return SIMD2(o.x + d.x * t, o.z + d.z * t)
     }
 
-    private func pickItem(_ o: SIMD3<Float>, _ d: SIMD3<Float>, _ room: Room) -> UInt32? {
+    func pickItem(_ o: SIMD3<Float>, _ d: SIMD3<Float>, _ room: Room) -> UInt32? {
         var best: (UInt32, Float)?
         for item in room.items {
             let bb = item.aabb
@@ -1330,6 +1471,7 @@ final class GameState: ObservableObject {
     // MARK: - Room editing
 
     func addItem(_ kind: FurnitureKind) {
+        guard roomLock == .none else { lockedNote(); return }
         guard let ri = currentRoomIndex, let me, rooms[ri].items.count < kMaxItemsPerRoom else { return }
         let fwd = SIMD2(sin(me.yaw), cos(me.yaw))
         let p = SIMD2(me.pos.x, me.pos.z) + fwd * 1.6
@@ -1349,6 +1491,7 @@ final class GameState: ObservableObject {
     }
 
     func updateSelected(_ change: (inout RoomItem) -> Void) {
+        guard roomLock == .none else { lockedNote(); return }
         guard let ri = currentRoomIndex, let id = selectedItemID,
               let ii = rooms[ri].items.firstIndex(where: { $0.id == id }) else { return }
         var item = rooms[ri].items[ii]
@@ -1363,6 +1506,7 @@ final class GameState: ObservableObject {
     func rotateSelected() { updateSelected { $0.rot = ($0.rot + 1) & 3 } }
 
     func duplicateSelected() {
+        guard roomLock == .none else { lockedNote(); return }
         guard let ri = currentRoomIndex, var item = selectedItem, rooms[ri].items.count < kMaxItemsPerRoom else { return }
         item.id = randomID()
         item.x += 0.5
@@ -1375,6 +1519,7 @@ final class GameState: ObservableObject {
     }
 
     func deleteSelected() {
+        guard roomLock == .none else { lockedNote(); return }
         if selectedPropID != nil { removeSelectedProp(); return }
         guard let ri = currentRoomIndex, let id = selectedItemID else { return }
         rooms[ri].items.removeAll { $0.id == id }
@@ -1386,6 +1531,7 @@ final class GameState: ObservableObject {
     }
 
     func updateRoomSettings(_ change: (inout RoomSettings) -> Void) {
+        guard roomLock != .running else { lockedNote(); return }
         guard let ri = currentRoomIndex else { return }
         var s = rooms[ri].settings
         change(&s)
@@ -1398,22 +1544,22 @@ final class GameState: ObservableObject {
         saveWorldSoon()
     }
 
-    private var lastSettingsSend: Double = 0
-    private var localSettingsChange: [UInt32: Double] = [:]
-    private var deferredSettings: [UInt32: RoomSettings] = [:]
+    var lastSettingsSend: Double = 0
+    var localSettingsChange: [UInt32: Double] = [:]
+    var deferredSettings: [UInt32: RoomSettings] = [:]
 
-    private func scheduleDeferredSettings(_ rid: UInt32) {
+    func scheduleDeferredSettings(_ rid: UInt32) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, let st = self.deferredSettings[rid] else { return }
             self.deferredSettings[rid] = nil
             self.handle(.roomSettings(st))   // applies it, or defers again if still dragging
         }
     }
-    private var pendingSettings: [UInt32: RoomSettings] = [:]   // per room: latest unsent
+    var pendingSettings: [UInt32: RoomSettings] = [:]   // per room: latest unsent
 
     /// Color wheels and sliders change settings dozens of times a second: send at most ~8/s,
     /// and always the final value (of every room that changed).
-    private func sendSettingsThrottled(_ st: RoomSettings) {
+    func sendSettingsThrottled(_ st: RoomSettings) {
         let wasEmpty = pendingSettings.isEmpty
         pendingSettings[st.id] = st
         if CACurrentMediaTime() - lastSettingsSend > 0.12 {
@@ -1423,7 +1569,7 @@ final class GameState: ObservableObject {
         }
     }
 
-    private func flushPendingSettings() {
+    func flushPendingSettings() {
         guard !pendingSettings.isEmpty else { return }
         lastSettingsSend = CACurrentMediaTime()
         let pending = pendingSettings
@@ -1432,11 +1578,11 @@ final class GameState: ObservableObject {
     }
 
     enum RoomTemplate: String, CaseIterable, Identifiable {
-        case empty = "Empty", living = "Living room", gaming = "Gaming den", kitchen = "Kitchen", maze = "Maze"
+        case empty = "Empty", living = "Living room", gaming = "Gaming den", kitchen = "Kitchen", maze = "Maze", arena = "Chase arena"
         var id: String { rawValue }
     }
 
-    func createRoom(name: String, template: RoomTemplate, mazeSize: MazeSize = .medium) {
+    func createRoom(name: String, template: RoomTemplate, mazeSize: MazeSize = .medium, arenaSize: ArenaSize = .medium) {
         guard rooms.count < kMaxRooms else { return }
         let n = name.limited(32).isEmpty ? template.rawValue : name.limited(32)
         let room: Room
@@ -1446,6 +1592,7 @@ final class GameState: ObservableObject {
         case .gaming: room = .gamingDen(name: n)
         case .kitchen: room = .kitchen(name: n)
         case .maze: room = MazeGenerator.makeRoom(name: n, size: mazeSize)
+        case .arena: room = ArenaGenerator.makeRoom(name: n, size: arenaSize)
         }
         // Not added locally: the host confirms (and cleans up) every new room, so all Macs agree.
         client?.send(.createRoom(room))
@@ -1454,6 +1601,7 @@ final class GameState: ObservableObject {
 
     func deleteCurrentRoom() {
         guard rooms.count > 1 else { return }
+        guard roomLock != .running else { lockedNote(); return }
         let id = currentRoomID
         // The host confirms with roomRemoved (to everyone, us included) and moves everyone inside.
         client?.send(.deleteRoom(id))
@@ -1461,7 +1609,7 @@ final class GameState: ObservableObject {
 
     /// The room I'm in was resized or rearranged: don't stay outside the new walls or
     /// inside furniture, and drop a walk route that may now lead through walls.
-    private func roomShapeChanged() {
+    func roomShapeChanged() {
         guard let room = currentRoom, let me else { return }
         if path.contains(where: { abs($0.x) > room.width / 2 || abs($0.y) > room.depth / 2 }) { cancelWalk() }
         if me.emote == .sit {
@@ -1473,7 +1621,7 @@ final class GameState: ObservableObject {
             if stillSeated { return }
             standUp(me)
         }
-        let p = resolveCollisions(SIMD2(me.pos.x, me.pos.z), room)
+        let p = resolveCollisions(SIMD2(me.pos.x, me.pos.z), room, feet: me.pos.y, crouching: me.crouching)
         me.pos.x = p.x
         me.pos.z = p.y
         me.targetPos = me.pos
@@ -1485,7 +1633,7 @@ final class GameState: ObservableObject {
     /// The room I'm in was deleted. The host moves everyone inside to the first room;
     /// go there right away instead of standing in a room that no longer exists until
     /// that message arrives.
-    private func roomVanished() {
+    func roomVanished() {
         guard let first = rooms.first, var mine = peers[myID] else { return }
         currentRoomID = first.id
         let sp = first.spawnPoint()
@@ -1506,7 +1654,7 @@ final class GameState: ObservableObject {
 
     // MARK: - Per-frame simulation
 
-    private func snapCamera() {
+    func snapCamera() {
         if let me {
             camTarget = me.pos + SIMD3(0, 1.1, 0)
             camYaw = wrapAngle(me.yaw + .pi)
@@ -1515,23 +1663,23 @@ final class GameState: ObservableObject {
         updateCamera()
     }
 
-    private func updateCamera() {
+    func updateCamera() {
         let view: M4
         let proj: M4
         // A zero-width or zero-height view (minimized, mid-resize) would make the projection infinite.
         let aspect = self.aspect.isFinite ? min(max(self.aspect, 0.05), 20) : 1.5
-        if firstPerson, let me {
-            var y = me.pos.y + 1.42
-            if me.walking { y += abs(sin(me.walkPhase)) * 0.035 }
-            if me.emote == .jump {
-                let u = min(Float(CACurrentMediaTime() - me.emoteStart) / 0.8, 1)
-                y += 4 * u * (1 - u) * 0.7
-            }
+        if let cam = poolCam {
+            eye = cam.eye
+            view = M4.lookAt(eye: cam.eye, center: cam.look, up: SIMD3(0, 1, 0))
+            proj = M4.perspective(fovY: 55 * .pi / 180, aspect: aspect, near: 0.05, far: 150)
+        } else if firstPerson, let me {
+            var y = me.pos.y + eyeHeight
+            if me.walking && vertVel == 0 { y += abs(sin(me.walkPhase)) * 0.035 }
             eye = SIMD3(me.pos.x, y, me.pos.z)
             let cp = cos(fpPitch)
             let look = SIMD3(-sin(camYaw) * cp, sin(fpPitch), -cos(camYaw) * cp)
             view = M4.lookAt(eye: eye, center: eye + look, up: SIMD3(0, 1, 0))
-            proj = M4.perspective(fovY: 70 * .pi / 180, aspect: aspect, near: 0.05, far: 150)
+            proj = M4.perspective(fovY: (70 + fovKick) * .pi / 180, aspect: aspect, near: 0.05, far: 150)
         } else {
             let cp = cos(camPitch)
             eye = camTarget + SIMD3(sin(camYaw) * cp, sin(camPitch), cos(camYaw) * cp) * camDist
@@ -1547,7 +1695,7 @@ final class GameState: ObservableObject {
     func frameUniforms() -> FrameUniforms {
         // Maze corridors are all tall vertical walls, which the overhead sun barely
         // reaches, so mazes get a brighter ambient fill.
-        let maze = currentRoom?.maze != nil
+        let maze = currentRoom?.isChallenge == true
         return FrameUniforms(viewProj: viewProj,
                       lightDir: SIMD4(simd_normalize(SIMD3<Float>(0.35, 0.85, 0.4)), 0),
                       sky: maze ? SIMD4(0.8, 0.8, 0.84, 0) : SIMD4(0.62, 0.62, 0.66, 0),
@@ -1565,8 +1713,11 @@ final class GameState: ObservableObject {
         var active = now - lastCameraInput < 0.25
         guard let room = currentRoom, let me else { updateCamera(); return false }
 
+        pollHeldKeys(now: now)
+        if !keys.isEmpty { active = true }
+
         // First person: left/right arrows turn (handy on a trackpad); A/D strafe.
-        if firstPerson {
+        if firstPerson && poolAiming == nil {
             var turn: Float = 0
             if keys.contains(Key.left) { turn += 1 }
             if keys.contains(Key.right) { turn -= 1 }
@@ -1585,13 +1736,18 @@ final class GameState: ObservableObject {
         if keys.contains(Key.d) || (!firstPerson && keys.contains(Key.right)) { input += right }
         if keys.contains(Key.a) || (!firstPerson && keys.contains(Key.left)) { input -= right }
         let frozen = raceFrozen
-        if frozen {
+        // A panel on screen or a cue in hand: your feet stay put.
+        let pinned = panel != nil || poolAiming != nil
+        if frozen || pinned {
             input = .zero
             if !path.isEmpty { cancelWalk() }
         }
 
         var dir: SIMD2<Float>?
-        var speed: Float = 3.2
+        let stance = currentStance(input: input, room: room, now: now, dt: dt)
+        var speed = stance.speed
+        me.crouching = stance.crouching
+        me.sprinting = stance.sprinting
         let here = SIMD2(me.pos.x, me.pos.z)
         if simd_length_squared(input) > 0 {
             // Keys always win over click-to-walk.
@@ -1627,7 +1783,7 @@ final class GameState: ObservableObject {
             if me.emote == .sit { standUp(me) }
             if me.emote != .none && me.emote != .jump { me.emote = .none }
             let step = dir * speed * dt
-            let p = resolveCollisions(here + step, room)
+            let p = resolveCollisions(here + step, room, feet: me.pos.y, crouching: me.crouching)
             if !path.isEmpty {
                 // Watchdog: if we stop getting closer to the next waypoint (someone moved
                 // furniture into the way, a toy is in the way...), plan again; after a couple
@@ -1654,7 +1810,7 @@ final class GameState: ObservableObject {
                 me.pos.z = p.y
                 me.targetYaw = firstPerson ? camYaw + .pi : atan2(dir.x, dir.y)
                 me.walking = true
-                me.walkPhase = (me.walkPhase + dt * 11).truncatingRemainder(dividingBy: 2 * .pi * 64)
+                me.walkPhase = (me.walkPhase + dt * 11 * speed / kWalkSpeed).truncatingRemainder(dividingBy: 2 * .pi * 64)
             }
             active = true
         } else if me.walking {
@@ -1669,7 +1825,7 @@ final class GameState: ObservableObject {
             var p = SIMD2(me.pos.x, me.pos.z)
             let total = knock * dt
             let n = max(1, Int((simd_length(total) / 0.15).rounded(.up)))
-            for _ in 0..<n { p = resolveCollisions(p + total / Float(n), room) }
+            for _ in 0..<n { p = resolveCollisions(p + total / Float(n), room, feet: me.pos.y, crouching: me.crouching) }
             me.pos.x = p.x
             me.pos.z = p.y
             knock *= exp(-dt * 5)
@@ -1686,11 +1842,13 @@ final class GameState: ObservableObject {
             me.yaw = lerpAngle(me.yaw, me.targetYaw, 1 - exp(-dt * 14))
             active = true
         }
+        if updateVertical(me, room: room, dt: dt, now: now) { active = true }
+        if updateStanceVisuals(dt: dt) { active = true }
         me.targetPos = me.pos
         let at = SIMD2(me.pos.x, me.pos.z)
         // A walk, sit or grab in progress must keep the loop running even on a frame where
         // nothing visibly moved (e.g. the frame a waypoint is reached).
-        if !path.isEmpty || sitTarget != nil || grabTarget != nil { active = true }
+        if !path.isEmpty || sitTarget != nil || grabTarget != nil || interactTarget != nil { active = true }
 
         // Arrived (or gave up): sit down if that's what the click was for.
         if path.isEmpty {
@@ -1783,6 +1941,8 @@ final class GameState: ObservableObject {
             }
         }
 
+        if updateFeatures(room: room, me: me, at: at, dt: dt, now: now) { active = true }
+
         // Emotes.
         for a in avatars.values {
             guard let dur = a.emote.duration else { continue }
@@ -1793,6 +1953,8 @@ final class GameState: ObservableObject {
         // Remote avatars glide toward their latest network position.
         let k = 1 - exp(-dt * 14)
         for a in avatars.values where a.id != myID {
+            let c = (a.crouching ? Float(1) : 0) - a.crouchAmount
+            if abs(c) > 0.003 { a.crouchAmount += c * (1 - exp(-dt * 12)); active = true }
             let d = a.targetPos - a.pos
             let dist = simd_length(d)
             if dist > 4 { a.pos = a.targetPos } else if dist > 0.002 { a.pos += d * k; active = true } else { a.pos = a.targetPos }
@@ -1800,7 +1962,7 @@ final class GameState: ObservableObject {
             // Nothing heard for a second: they stopped (or their window is hidden); don't
             // animate a walk forever, which would also keep this Mac from ever idling.
             if a.walking && now - a.lastHeard > 1.0 { a.walking = false }
-            if a.walking { a.walkPhase = (a.walkPhase + dt * 11).truncatingRemainder(dividingBy: 2 * .pi * 64); active = true }
+            if a.walking { a.walkPhase = (a.walkPhase + dt * (a.sprinting ? 18 : a.crouching ? 6 : 11)).truncatingRemainder(dividingBy: 2 * .pi * 64); active = true }
         }
 
         // Drones glide toward the host's positions, facing (and leaning) where they fly.
@@ -1845,7 +2007,7 @@ final class GameState: ObservableObject {
         if charging { active = true }
 
         // Camera follows smoothly.
-        let desired = me.pos + SIMD3(0, me.emote == .sit ? 1.4 : 1.1, 0)
+        let desired = me.pos + SIMD3(0, me.emote == .sit ? 1.4 : (me.crouching ? 0.75 : 1.1), 0)
         let cd = desired - camTarget
         if firstPerson {
             camTarget = desired       // keep in sync so switching back doesn't swoop
@@ -1871,11 +2033,11 @@ final class GameState: ObservableObject {
         return active
     }
 
-    private func sameColor(_ a: RGB, _ b: RGB) -> Bool {
+    func sameColor(_ a: RGB, _ b: RGB) -> Bool {
         simd_distance(a.v3, b.v3) < 0.04
     }
 
-    private func trophyCelebration(_ goal: RoomItem, now: Double) {
+    func trophyCelebration(_ goal: RoomItem, now: Double) {
         Sfx.play("Hero")
         for k in 0..<3 {
             bursts.append(Burst(pos: SIMD3(goal.x, 1.5, goal.z), color: RGB(hex: 0xF2C14E), start: now + Double(k) * 0.25))
@@ -1883,11 +2045,13 @@ final class GameState: ObservableObject {
         if let me { showBubble(me, "🏆") }
     }
 
-    private func resolveCollisions(_ p0: SIMD2<Float>, _ room: Room) -> SIMD2<Float> {
+    /// - feet: how high my feet are. Anything whose top is below them is under me, not in my way.
+    /// - crouching: crawl gaps are passable.
+    func resolveCollisions(_ p0: SIMD2<Float>, _ room: Room, feet: Float = 0, crouching: Bool = false) -> SIMD2<Float> {
         let r: Float = 0.28
         var p = p0
         for _ in 0..<2 {
-            for item in room.items where item.kind.spec.solid {
+            for item in room.items where item.kind.spec.solid && !passable(item, feet: feet, crouching: crouching) {
                 let h = item.halfExtents + r
                 let dx = p.x - item.x, dz = p.y - item.z
                 if abs(dx) < h.x && abs(dz) < h.y {
@@ -2044,11 +2208,12 @@ extension GameState {
         }
         for p in peers.values where p.roomID == currentRoomID && avatars[p.id] == nil { v.append("\(p.profile.name) is here but not shown") }
         if peers[myID]?.roomID != currentRoomID { v.append("host thinks I'm in room \(peers[myID]?.roomID ?? 0), I think \(currentRoomID)") }
-        if drones.count > 64 { v.append("\(drones.count) drones tracked") }
+        if !houseOptions.unlimitedDrones && drones.count > 64 { v.append("\(drones.count) drones tracked") }
         if bursts.count > 64 { v.append("\(bursts.count) bursts pending") }
         if chatLog.count > 200 { v.append("chat log grew to \(chatLog.count)") }
-        if room.maze != nil && !firstPerson { v.append("third person inside a maze") }
-        if room.maze == nil && mazeForcedFP { v.append("still forced into first person outside a maze") }
+        if room.isChallenge && !firstPerson { v.append("third person inside a challenge room") }
+        v += featureViolations(room: room, me: me)
+        if !room.isChallenge && mazeForcedFP { v.append("still forced into first person outside a maze") }
         if !room.hasCourse, mazeTimer != .idle { v.append("maze timer active with no start pad + trophy in the room") }
         if let t = teleportLock, !room.items.contains(where: { $0.id == t }) { v.append("teleport lock on a pad that's gone") }
         if me.emote == .sit && me.walking { v.append("walking while sitting") }
