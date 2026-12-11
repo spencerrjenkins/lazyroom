@@ -330,7 +330,7 @@ enum FeatureTest {
         let me = s.me!
         me.emote = .none
         me.pos = .zero
-        s.update(dt: 1.0 / 60, now: CACurrentMediaTime())
+        _ = s.update(dt: 1.0 / 60, now: CACurrentMediaTime())
         return (s, me, {})
     }
 

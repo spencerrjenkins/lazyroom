@@ -350,7 +350,7 @@ extension FeatureTest {
         guard let device = MTLCreateSystemDefaultDevice(), let r = Renderer(device: device) else { print("  (no GPU here: skipping the renderer)"); return }
         let s = GameState()
         s.loadDemo()
-        s.update(dt: 0, now: CACurrentMediaTime())
+        _ = s.update(dt: 0, now: CACurrentMediaTime())
         r.game = s
         s.firstPerson = false; s.aspect = 1.6; s.updateCamera()
         func picture(_ w: Int = 320, _ h: Int = 200) -> [UInt8] { (r.renderImage(width: w, height: h)?.dataProvider?.data as Data?).map { [UInt8]($0) } ?? [] }
@@ -505,7 +505,7 @@ extension FeatureTest {
                 g.loadDemo()
                 for d in swarm(drones, in: g.rooms[0]) { g.drones[d.id + 1000] = DroneState(id: d.id + 1000, owner: 1, pos: d.pos, now: 1e12) }
                 g.aspect = 1.6
-                g.update(dt: 0, now: CACurrentMediaTime())
+                _ = g.update(dt: 0, now: CACurrentMediaTime())
                 r.game = g
                 for (what, fx, dof, scale) in [("effects off", 0, 0, 1), ("ultra", 2, 0, 1), ("ultra + depth of field", 2, 0.7, 1), ("ultra + depth of field at 150%", 2, 0.7, 1.5)] as [(String, Int, Float, Float)] {
                     g.settings.effects = fx; g.settings.dofAmount = dof

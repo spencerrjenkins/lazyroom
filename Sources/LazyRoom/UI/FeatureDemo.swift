@@ -35,7 +35,7 @@ enum FeatureDemo {
             if scene == "--pool" {
                 let game = PoolGame(item: table.id, seed: 3)
                 _ = game.join(g.myID, name: "Spencer"); _ = game.join(2, name: "Alex")
-                if game.info.current != g.myID { _ = game.leave(game.info.current); _ = game.join(9, name: "Alex") }
+                if game.info.current != g.myID { game.leave(game.info.current); _ = game.join(9, name: "Alex") }
                 g.poolInfos[table.id] = game.info
                 g.poolBalls[table.id] = game.info.balls.map(PoolBallState.init)
                 g.poolAiming = table.id

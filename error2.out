@@ -1,0 +1,50 @@
+lazyroom % ./build.sh        
+▸ Compiling (release)…
+Building for production...
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:353:11: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+351 |         let s = GameState()
+352 |         s.loadDemo()
+353 |         s.update(dt: 0, now: CACurrentMediaTime())
+    |           `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+354 |         r.game = s
+355 |         s.firstPerson = false; s.aspect = 1.6; s.updateCamera()
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:508:19: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+506 |                 for d in swarm(drones, in: g.rooms[0]) { g.drones[d.id + 1000] = DroneState(id: d.id + 1000, owner: 1, pos: d.pos, now: 1e12) }
+507 |                 g.aspect = 1.6
+508 |                 g.update(dt: 0, now: CACurrentMediaTime())
+    |                   `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+509 |                 r.game = g
+510 |                 for (what, fx, dof, scale) in [("effects off", 0, 0, 1), ("ultra", 2, 0, 1), ("ultra + depth of field", 2, 0.7, 1), ("ultra + depth of field at 150%", 2, 0.7, 1.5)] as [(String, Int, Float, Float)] {
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/ChallengeTest.swift:565:41: warning: capture of 'g' with non-Sendable type 'GameState' in a '@Sendable' closure [#SendableClosureCaptures]
+563 |                 let t = CACurrentMediaTime()
+564 |                 if !w.occlusionState.contains(.visible) { hidden = true }
+565 |                 if k >= 0, steps[k].1 { g.camYaw += 0.004; g.updateCamera(); g.wake() }
+    |                                         `- warning: capture of 'g' with non-Sendable type 'GameState' in a '@Sendable' closure [#SendableClosureCaptures]
+566 |                 guard k < 0 || t - since > 4.5 else { return }
+567 |                 if k >= 0 {
+
+~/Documents/lazyroom/Sources/LazyRoom/Game/GameState.swift:241:13: note: class 'GameState' does not conform to the 'Sendable' protocol
+ 239 | }
+ 240 | 
+ 241 | final class GameState: ObservableObject {
+     |             `- note: class 'GameState' does not conform to the 'Sendable' protocol
+ 242 |     enum Phase: Equatable { case lobby, connecting(String), inRoom }
+ 243 | 
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/FeatureDemo.swift:38:50: warning: using '_' to ignore the result of a Void-returning function is redundant
+ 36 |                 let game = PoolGame(item: table.id, seed: 3)
+ 37 |                 _ = game.join(g.myID, name: "Spencer"); _ = game.join(2, name: "Alex")
+ 38 |                 if game.info.current != g.myID { _ = game.leave(game.info.current); _ = game.join(9, name: "Alex") }
+    |                                                  `- warning: using '_' to ignore the result of a Void-returning function is redundant
+ 39 |                 g.poolInfos[table.id] = game.info
+ 40 |                 g.poolBalls[table.id] = game.info.balls.map(PoolBallState.init)
+
+~/Documents/lazyroom/Sources/LazyRoom/UI/FeatureTest.swift:333:11: warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+331 |         me.emote = .none
+332 |         me.pos = .zero
+333 |         s.update(dt: 1.0 / 60, now: CACurrentMediaTime())
+    |           `- warning: result of call to 'update(dt:now:)' is unused [#no-usage]
+334 |         return (s, me, {})
+335 |     }
